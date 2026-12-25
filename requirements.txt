@@ -1,0 +1,8 @@
+customtkinter
+SpeechRecognition
+PyAudio
+pywin32
+psutil
+pyautogui
+pillow
+vosk
