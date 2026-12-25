@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """Голос и ИИ-мозг Джарвиса.
 
-Narrator — озвучка: нейроголоса Microsoft Edge (edge-tts) через интернет,
-при неудаче — системный голос Windows (SAPI).
+Narrator — озвучка в порядке приоритета:
+    edge   — нейроголоса Microsoft Edge (самый живой голос, нужен интернет);
+    google — запасной онлайн-голос Google (без библиотек, нужен интернет);
+    system — системный голос Windows (SAPI), работает всегда.
+Если движок упал, причина пишется в журнал, а движок ставится на паузу.
 Brain    — свободные вопросы через OpenAI-совместимый API и долгая память.
 """
 
@@ -13,7 +16,6 @@ import logging
 import os
 import queue
 import re
-import sys
 import tempfile
 import threading
 import time
@@ -21,6 +23,7 @@ from collections import deque
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
 
 import pythoncom
@@ -32,11 +35,13 @@ log = logging.getLogger("jarvis")
 
 MEMORY_PATH = BASE_DIR / "memory.json"
 MCI_ALIAS = "jarvis_tts"
-EDGE_RETRY_DELAY = 120  # секунд: после сбоя нейроголоса пробуем системный
-
-
-class BrainError(RuntimeError):
-    """ИИ недоступен: нет связи, неверный ключ или модель."""
+PLAYBACK = threading.Lock()     # MCI работает с одним файлом за раз
+COOLDOWN = 120                  # секунд: сколько не пробуем упавший движок
+BASE_ORDER = {"auto": ("edge", "google", "system"), "edge": ("edge", "system"),
+              "google": ("google", "system"), "system": ("system",)}
+GOOGLE_TTS = "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ru&q="
+BROWSER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                 "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
 
 
 def _mci(command):
@@ -51,18 +56,36 @@ def clean_speech_text(text):
     return " ".join(text.split())[:600]
 
 
+def split_speech(text, limit=170):
+    """Режем длинную фразу на куски по словам (ограничение онлайн-голосов)."""
+    chunks, current = [], ""
+    for word in text.split():
+        if len(current) + len(word) + 1 > limit:
+            chunks.append(current)
+            current = word
+        else:
+            current = f"{current} {word}".strip()
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
 class Narrator(threading.Thread):
     """Озвучка в отдельном потоке, чтобы не задерживать интерфейс."""
 
     def __init__(self, config, enabled):
         super().__init__(daemon=True, name="speaker")
-        self.enabled = enabled
         self.config = config
+        self.enabled = enabled
         self.queue = queue.Queue()
         self.busy = threading.Event()
-        self.edge_retry_at = 0.0
+        self.last_error = ""
+        self.engine_used = ""
+        self._failed = {}          # движок → время, до которого не пробуем
         self._sapi = None
         self._path = os.path.join(tempfile.gettempdir(), f"jarvis_tts_{os.getpid()}.mp3")
+
+    # — Очередь фраз —
 
     def say(self, text):
         text = (text or "").strip()
@@ -77,8 +100,12 @@ class Narrator(threading.Thread):
                 self.queue.get_nowait()
             except queue.Empty:
                 break
-        _mci(f"stop {MCI_ALIAS}")
-        _mci(f"close {MCI_ALIAS}")
+        if PLAYBACK.acquire(timeout=0.05):
+            try:
+                _mci(f"stop {MCI_ALIAS}")
+                _mci(f"close {MCI_ALIAS}")
+            finally:
+                PLAYBACK.release()
         if self._sapi is not None:
             try:
                 self._sapi.Speak("", 3)  # асинхронно + очистить очередь SAPI
@@ -98,9 +125,10 @@ class Narrator(threading.Thread):
             if self.queue.empty():
                 self.busy.clear()
 
+    # — Системный голос (запасной) —
+
     @staticmethod
     def _init_sapi():
-        """Русский системный голос — запасной вариант без интернета."""
         try:
             voice = win32com.client.Dispatch("SAPI.SpVoice")
             russian = [t for t in voice.GetVoices()
@@ -114,19 +142,36 @@ class Narrator(threading.Thread):
             log.exception("Системный голос недоступен")
             return None
 
+    def _speak_system(self, text):
+        if self._sapi is None:
+            self._sapi = self._init_sapi()
+        if self._sapi is None:
+            raise RuntimeError("в Windows не найден русский голос SAPI")
+        self._sapi.Speak(text)
+
+    # — Онлайн-голоса —
+
+    def _candidates(self):
+        mode = str(self.config.get("voice_engine", "auto")).lower()
+        now = time.monotonic()
+        return [engine for engine in BASE_ORDER.get(mode, BASE_ORDER["auto"])
+                if engine == "system" or now >= self._failed.get(engine, 0)]
+
+    def _note_failure(self, engine, exc):
+        self.last_error = f"{engine}: {exc!r}"
+        self._failed[engine] = time.monotonic() + COOLDOWN
+        log.warning("Голос «%s» недоступен: %r", engine, exc)
+
     def speak(self, text):
-        engine = str(self.config.get("voice_engine", "auto")).lower()
-        if engine in ("auto", "edge") and time.monotonic() >= self.edge_retry_at:
+        for engine in self._candidates():
             try:
-                self._speak_edge(text)
+                getattr(self, f"_speak_{engine}")(text)
+                self.engine_used = engine
+                log.info("Озвучено через %s: %.60s", engine, text)
                 return
             except Exception as exc:
-                log.warning("Нейроголос недоступен (%r), перехожу на системный", exc)
-                self.edge_retry_at = time.monotonic() + EDGE_RETRY_DELAY
-        if self._sapi is not None:
-            self._sapi.Speak(text)
-        else:
-            log.error("Озвучка невозможна: нет ни нейроголоса, ни системного голоса")
+                self._note_failure(engine, exc)
+        log.error("Ни один голос не сработал. %s", self.last_error)
 
     def _speak_edge(self, text):
         import edge_tts  # импорт здесь: без библиотеки программа всё равно работает
@@ -135,25 +180,64 @@ class Narrator(threading.Thread):
             talk = edge_tts.Communicate(clean_speech_text(text),
                                         self.config.get("voice", "ru-RU-DmitryNeural"),
                                         rate=str(self.config.get("voice_rate", "+0%")))
-            await talk.save(self._path)
+            await asyncio.wait_for(talk.save(self._path), 15)
 
+        policy = getattr(asyncio, "WindowsSelectorEventLoopPolicy", None)
+        if policy:
+            asyncio.set_event_loop_policy(policy())  # надёжнее для aiohttp
         asyncio.run(save())
-        _mci(f"close {MCI_ALIAS}")
-        error = _mci(f'open "{self._path}" type mpegvideo alias {MCI_ALIAS}')
-        if error:
-            raise OSError(f"проигрыватель Windows не открыл файл (код {error})")
-        try:
-            _mci(f"play {MCI_ALIAS} wait")  # блокирует поток до конца фразы
-        finally:
+        if os.path.getsize(self._path) < 1000:
+            raise RuntimeError("сервис вернул пустой звук")
+        self._play_mp3(self._path)
+
+    def _speak_google(self, text):
+        for chunk in split_speech(clean_speech_text(text)):
+            request = Request(GOOGLE_TTS + quote(chunk), headers={"User-Agent": BROWSER_AGENT})
+            with urlopen(request, timeout=10) as response:
+                data = response.read()
+            if len(data) < 1000:
+                raise RuntimeError("сервис вернул пустой звук")
+            with open(self._path, "wb") as file:
+                file.write(data)
+            self._play_mp3(self._path)
+
+    def _play_mp3(self, path):
+        with PLAYBACK:
             _mci(f"close {MCI_ALIAS}")
+            error = _mci(f'open "{path}" type mpegvideo alias {MCI_ALIAS}')
+            if error:
+                raise RuntimeError(f"проигрыватель Windows не открыл файл (код {error})")
+            try:
+                _mci(f"play {MCI_ALIAS} wait")
+            finally:
+                _mci(f"close {MCI_ALIAS}")
+
+    # — Проверка из окна настроек —
+
+    def test(self, engine, done):
+        """Пробует движок в отдельном потоке: done(успех, сообщение)."""
+        def run():
+            started = time.monotonic()
+            try:
+                getattr(self, f"_speak_{engine}")("Проверка голоса. Джарвис на связи.")
+                self._failed.pop(engine, None)
+                done(True, f"«{engine}»: работает, {time.monotonic() - started:.1f} с")
+            except Exception as exc:
+                self._note_failure(engine, exc)
+                done(False, f"«{engine}»: ошибка — {exc}")  # текст ошибки виден в окне
+        threading.Thread(target=run, daemon=True, name="voice-test").start()
+
+    def describe(self):
+        names = {"edge": "нейроголос Edge", "google": "голос Google",
+                 "system": "системный голос Windows", "": "ещё не говорил"}
+        return names.get(self.engine_used, self.engine_used)
 
 
 class Brain:
     """Свободные вопросы к LLM и память о пользователе.
 
     Работает с любым OpenAI-совместимым API: OpenRouter, OpenAI, локальный Ollama.
-    Модель может сама вызвать команду ассистента строкой «CMD: …»; такие команды
-    проходят тот же разбор, что и голос, а опасные всё равно требуют «да».
+    Модель может сама вызвать команду ассистента строкой «CMD: …».
     """
 
     MAX_STEPS = 3
@@ -165,7 +249,7 @@ class Brain:
         self.api_key = str(config.get("api_key", "")).strip()
         self.model = str(config.get("model", "")).strip()
         self.temperature = float(config.get("temperature", 0.4))
-        self.history = deque(maxlen=12)  # последние реплики диалога
+        self.history = deque(maxlen=12)
         self.memory = self._load()
 
     def enabled(self):
@@ -259,3 +343,7 @@ class Brain:
             raise BrainError(f"нет связи: {exc.reason}") from exc
         except (TimeoutError, ValueError, KeyError, IndexError, TypeError, OSError) as exc:
             raise BrainError(str(exc)) from exc
+
+
+class BrainError(RuntimeError):
+    """ИИ недоступен: нет связи, неверный ключ или модель."""

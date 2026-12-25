@@ -56,7 +56,8 @@ except ImportError as exc:
     ctypes.windll.user32.MessageBoxW(0, message, "Джарвис", 0x10)
     sys.exit(1)
 
-from agent import Brain, BrainError, Narrator, clean_speech_text
+from agent import Brain, BrainError, Narrator, clean_speech_text, split_speech
+import settings_ui
 from skills import (BASE_DIR, Skills, calculate, confirmed_action, press_combo,
                     words_to_numbers)
 
@@ -104,7 +105,34 @@ HIDE_PROCESSES = {"chrome.exe", "firefox.exe", "msedge.exe", "opera.exe",
 log = logging.getLogger("jarvis")
 
 
+class _NullStream:
+    """Заглушка вместо отсутствующих stdout/stderr."""
+
+    def write(self, *_):
+        return 0
+
+    def flush(self):
+        pass
+
+    def isatty(self):
+        return False
+
+
+def fix_frozen_streams():
+    """В сборке --noconsole sys.stdout и sys.stderr равны None.
+
+    Из-за этого падают библиотеки, которые пишут в поток или логируют
+    (aiohttp и edge_tts в том числе), поэтому подменяем их до запуска.
+    """
+    if getattr(sys, "frozen", False):
+        if sys.stdout is None:
+            sys.stdout = _NullStream()
+        if sys.stderr is None:
+            sys.stderr = _NullStream()
+
+
 def setup_logging():
+    fix_frozen_streams()
     handlers = [logging.FileHandler(BASE_DIR / "assistant.log", encoding="utf-8")]
     if sys.stdout:  # без консоли stdout отсутствует
         handlers.append(logging.StreamHandler(sys.stdout))
@@ -843,6 +871,8 @@ class App(ctk.CTk):
         self.bubbles = []
 
         self.build_ui()
+        # Панель настроек создаётся последней и перекрывает окно через place()
+        settings_ui.build_settings_panel(self, save_config, BASE_DIR / "assistant.log")
         self.place_window()
         self.append_log("Джарвис", "Привет! Скажите «Джарвис, что ты умеешь».")
 
@@ -869,6 +899,8 @@ class App(ctk.CTk):
         title.pack(side="left")
         self.button(header, "✕", self.quit_app, width=32, fg_color=BG,
                     hover_color="#8b1e3f").pack(side="right")
+        self.button(header, "⚙", self.open_settings, width=32, fg_color=BG,
+                    hover_color=BORDER).pack(side="right", padx=(0, 4))
         for widget in (header, title):  # перетаскивание за заголовок
             widget.bind("<ButtonPress-1>", self.start_drag)
             widget.bind("<B1-Motion>", self.drag)
@@ -1017,6 +1049,8 @@ class App(ctk.CTk):
                                                 before=self.chat)
                     else:
                         self.confirm_frame.pack_forget()
+                elif kind == "call":  # отложенное действие из другого потока
+                    data[0]()
                 elif kind in ("show", "hide"):
                     self.override = (kind == "show", time.monotonic() + data[0])
                 elif kind == "quit":
@@ -1054,6 +1088,25 @@ class App(ctk.CTk):
             self.orb.configure(image=self.frames[key])
         self.after(60, self.animate)
 
+    def open_settings(self):
+        self.refresh_settings()
+        self.settings_overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
+        self.settings_overlay.lift()
+
+    def close_settings(self):
+        self.settings_overlay.place_forget()
+
+    def apply_settings(self):
+        """Применяет config.json без перезапуска программы."""
+        self.attributes("-alpha", float(self.config_data["opacity"]))
+        self.executor.wake_words = {normalize(w) for w in self.config_data["wake_words"]}
+        self.detector.strict = bool(self.config_data["strict_visibility"])
+        self.executor.brain = Brain(self.executor)  # новый ключ и модель — новый мозг
+        self.speaker.enabled = bool(self.config_data["voice_replies"])
+        # говорящий браузер сразу сообщит, какой голос выбран
+        self.after(200, lambda: self.note(f"Голос: {self.config_data['voice']}, "
+                                          f"движок: {self.config_data['voice_engine']}"))
+
     def quit_app(self):
         self.voice.stop.set()
         self.destroy()
@@ -1070,6 +1123,9 @@ def selftest():
         assert normalize("в восемнадцать тридцать") == "в 18 30"
         assert calculate("25 умножить на 4") == 100
         assert render_orb("listen", 0.5).size == (150, 150)
+        assert split_speech("слово " * 100) and len(split_speech("а" * 400)[0]) <= 170
+        assert Narrator(dict(DEFAULT_CONFIG), True).describe() == "ещё не говорил"
+        import settings_ui  # noqa: F401  панель настроек должна собираться в .exe
 
         class Stub:  # заготовка исполнителя для проверки мозга
             pass
