@@ -1,20 +1,23 @@
 # -*- coding: utf-8 -*-
 """
-Голосовой ассистент «Джарвис» для Windows 10/11.
+Голосовой ассистент «Джарвис» 3.0 для Windows 10/11.
 
 Потоки:
     главный      — GUI (customtkinter) и проверка активного окна;
-    listener     — непрерывно пишет фразы с микрофона;
-    recognizer   — переводит аудио в текст (Google или Vosk);
+    listener     — читает микрофон и режет речь на фразы (Vosk);
+    recognizer   — уточняет фразу через Google (если есть связь);
     executor     — разбирает и выполняет команды;
     speaker      — озвучивает ответы (Windows SAPI).
 Tkinter не потокобезопасен, поэтому фоновые потоки не трогают виджеты,
 а кладут сообщения в очередь ui_queue.
 """
 
+import array
 import ctypes
+import difflib
 import json
 import logging
+import math
 import os
 import queue
 import re
@@ -23,6 +26,7 @@ import sys
 import threading
 import time
 import webbrowser
+from collections import deque
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -34,6 +38,7 @@ try:
     import winreg
     import customtkinter as ctk
     import psutil
+    import pyaudio
     import pyautogui
     import pythoncom
     import speech_recognition as sr
@@ -44,6 +49,7 @@ try:
     import win32gui
     import win32process
     import winerror
+    from PIL import Image, ImageDraw, ImageFilter
     from win32com.shell import shell, shellcon
 except ImportError as exc:
     message = f"Не установлена библиотека: {exc.name}\n\npip install -r requirements.txt"
@@ -59,15 +65,15 @@ CONFIG_PATH = BASE_DIR / "config.json"
 
 DEFAULT_CONFIG = {
     "wake_words": ["джарвис", "жарвис", "джервис", "jarvis", "компьютер"],
-    # "google" — точнее, нужен интернет; "vosk" — оффлайн, нужна папка модели
+    # "google" — точнее, нужен интернет; "vosk" — только оффлайн
     "engine": "google",
     "vosk_model_path": "model",
-    "microphone_index": None,
+    "microphone_name": "",        # пусто = микрофон Windows по умолчанию
     "voice_replies": True,
     # True  — окно видно ТОЛЬКО на рабочем столе и в Проводнике;
     # False — прячется лишь для браузеров, плееров, игр и полного экрана
     "strict_visibility": True,
-    "opacity": 0.92,
+    "opacity": 0.96,
     "browser": "chrome",          # chrome / msedge / firefox
     "dota_path": "",              # пусто = запуск через Steam
     "city": "Москва",             # город для прогноза погоды
@@ -87,7 +93,7 @@ log = logging.getLogger("jarvis")
 
 def setup_logging():
     handlers = [logging.FileHandler(BASE_DIR / "assistant.log", encoding="utf-8")]
-    if sys.stdout:  # при запуске через pythonw.exe консоли нет
+    if sys.stdout:  # без консоли stdout отсутствует
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(level=logging.INFO, handlers=handlers,
                         format="%(asctime)s %(levelname)s [%(threadName)s] %(message)s")
@@ -99,11 +105,18 @@ def load_config():
         if CONFIG_PATH.exists():
             config.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
         else:
-            CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2),
-                                   encoding="utf-8")
+            save_config(config)
     except (OSError, ValueError, TypeError) as exc:
         log.error("Ошибка config.json, использую настройки по умолчанию: %s", exc)
     return config
+
+
+def save_config(config):
+    try:
+        CONFIG_PATH.write_text(json.dumps(config, ensure_ascii=False, indent=2),
+                               encoding="utf-8")
+    except OSError as exc:
+        log.error("Не удалось сохранить настройки: %s", exc)
 
 
 def normalize(text):
@@ -112,6 +125,21 @@ def normalize(text):
     text = re.sub(r"(?<!\d)[.,:]|[.,:](?!\d)", " ", text)  # «18:30» и «2,5» остаются
     text = re.sub(r"(?<=[^\W\d])-|-(?=[^\W\d])", " ", text)
     return words_to_numbers(" ".join(text.split()))
+
+
+def list_microphones():
+    """Словарь «имя → номер устройства» (только MME, без дубликатов)."""
+    audio = pyaudio.PyAudio()
+    try:
+        devices = {}
+        host = audio.get_default_host_api_info()["index"]
+        for index in range(audio.get_device_count()):
+            info = audio.get_device_info_by_index(index)
+            if info["maxInputChannels"] > 0 and info["hostApi"] == host:
+                devices[info["name"]] = index
+        return devices
+    finally:
+        audio.terminate()
 
 
 # ───────────────────────── Видимость окна ─────────────────────────
@@ -132,7 +160,6 @@ class VisibilityDetector:
 
     @staticmethod
     def is_fullscreen(hwnd):
-        """Окно перекрывает весь монитор, включая область панели задач."""
         monitor = win32api.MonitorFromWindow(hwnd, win32con.MONITOR_DEFAULTTONEAREST)
         ml, mt, mr, mb = win32api.GetMonitorInfo(monitor)["Monitor"]
         left, top, right, bottom = win32gui.GetWindowRect(hwnd)
@@ -161,7 +188,6 @@ class VisibilityDetector:
                 process = psutil.Process(pid).name().lower()
             except psutil.Error:
                 process = ""
-            # Диалоги копирования, свойств файла и т.п.
             if process == "explorer.exe" and cls in {"#32770", "OperationStatusWindow"}:
                 return True
             if self.strict:
@@ -180,7 +206,6 @@ class Speaker(threading.Thread):
         self.enabled = enabled
         self.queue = queue.Queue()
         self.busy = threading.Event()
-        self.finished_at = 0.0
 
     def say(self, text):
         if self.enabled:
@@ -207,7 +232,6 @@ class Speaker(threading.Thread):
             except Exception:
                 log.exception("Ошибка озвучки")
             if self.queue.empty():
-                self.finished_at = time.monotonic()
                 self.busy.clear()
 
 
@@ -239,6 +263,7 @@ class CommandExecutor(threading.Thread):
     CONFIRM_TIMEOUT = 20
     YES = {"да", "подтверждаю", "да подтверждаю", "да выключай", "да перезагружай"}
     NO = {"нет", "отмена", "отмени", "не надо", "отставить"}
+    FILLERS = {"эй", "ну", "окей", "ок", "привет", "слушай", "а"}
 
     def __init__(self, config, ui_queue, speaker):
         super().__init__(daemon=True, name="executor")
@@ -277,13 +302,17 @@ class CommandExecutor(threading.Thread):
                 log.exception("Ошибка команды %r", text)
                 self.reply(f"Не удалось выполнить команду: {exc}")
 
+    def is_wake_word(self, word):
+        # нестрогое сравнение: распознавание часто искажает «Джарвис»
+        return bool(difflib.get_close_matches(word, self.wake_words, 1, 0.75))
+
     def strip_wake_word(self, text):
-        """Ключевое слово ищем только в начале фразы: иначе «выключи компьютер»
-        само по себе считалось бы обращением к ассистенту."""
+        """Ключевое слово должно быть первым (или после «эй», «окей»),
+        иначе «выключи компьютер» считалось бы обращением."""
         words = text.split()
-        for i, word in enumerate(words[:2]):
-            if word in self.wake_words:
-                return True, " ".join(words[i + 1:])
+        start = 1 if len(words) > 1 and words[0] in self.FILLERS else 0
+        if words and self.is_wake_word(words[start]):
+            return True, " ".join(words[start + 1:])
         return False, text
 
     def handle(self, source, text):
@@ -301,6 +330,7 @@ class CommandExecutor(threading.Thread):
 
         # Ввод с клавиатуры не требует ключевого слова
         if source == "voice" and not woke and time.monotonic() > self.awaiting_until:
+            self.ui.put(("heard", f"Услышал «{text}». Начните со слова «Джарвис»"))
             return
 
         self.ui.put(("log", "Вы", text))
@@ -310,7 +340,6 @@ class CommandExecutor(threading.Thread):
             return
         self.awaiting_until = 0
 
-        # «включи браузер и открой ютуб» → две части
         if re.match(r"напомни|напечатай|запиши|заметка|добавь", command):
             parts = [command]  # свободный текст не разбиваем на команды
         else:
@@ -389,7 +418,6 @@ class CommandExecutor(threading.Thread):
             self.launch_dota()
             return
 
-        # Папки проверяются до сайтов и программ: «открой папку Google»
         folders = {
             r"рабоч\w+ стол|desktop|десктоп": ("Рабочий стол", shellcon.CSIDL_DESKTOP),
             r"документ|documents": ("Документы", shellcon.CSIDL_PERSONAL),
@@ -531,27 +559,31 @@ class CommandExecutor(threading.Thread):
 # ───────────────────────── Распознавание ─────────────────────────
 
 class VoiceEngine:
-    """Два потока: запись не останавливается, пока идёт распознавание."""
+    """Фразы выделяет сам Vosk, поэтому порог громкости не нужен
+    и тихие микрофоны тоже работают."""
+
+    RATE, CHUNK = 16000, 1600  # блок = 0,1 секунды
 
     def __init__(self, config, ui_queue, command_queue, speaker):
         self.config = config
         self.ui = ui_queue
         self.commands = command_queue
         self.speaker = speaker
-        self.audio = queue.Queue(maxsize=5)
+        self.phrases = queue.Queue(maxsize=5)
         self.stop = threading.Event()
         self.paused = threading.Event()
+        self.restart = threading.Event()  # сменили микрофон
         self.recognizer = sr.Recognizer()
-        self.recognizer.pause_threshold = 0.7
-        self.recognizer.operation_timeout = 10
+        self.recognizer.operation_timeout = 5
+        self.google_retry_at = 0
         self.vosk_model = None
 
     def start(self):
         threading.Thread(target=self.listen_loop, daemon=True, name="listener").start()
         threading.Thread(target=self.recognize_loop, daemon=True, name="recognizer").start()
 
-    def status(self, text, color="#22d3ee"):
-        self.ui.put(("status", text, color))
+    def status(self, text, state="listen"):
+        self.ui.put(("status", text, state))
 
     def load_vosk(self):
         if self.vosk_model:
@@ -567,8 +599,7 @@ class VoiceEngine:
         try:
             from vosk import Model, SetLogLevel
             SetLogLevel(-1)
-            # Vosk не открывает пути с кириллицей (имя пользователя в %TEMP%),
-            # поэтому переходим в папку и передаём только имя модели
+            # Vosk не открывает пути с кириллицей, поэтому передаём только имя папки
             os.chdir(path.parent)
             self.vosk_model = Model(path.name)
             return True
@@ -578,83 +609,189 @@ class VoiceEngine:
         finally:
             os.chdir(previous)
 
-    def listen_loop(self):
-        while not self.stop.is_set():
-            try:
-                with sr.Microphone(device_index=self.config["microphone_index"]) as source:
-                    self.status("Калибровка микрофона…", "#fbbf24")
-                    self.recognizer.adjust_for_ambient_noise(source, duration=1)
-                    self.status("Слушаю…")
-                    while not self.stop.is_set():
-                        if self.paused.is_set() or self.speaker.busy.is_set():
-                            # вычитываем поток, чтобы не накопился старый звук
-                            source.stream.read(source.CHUNK)
-                            continue
-                        started = time.monotonic()
-                        try:
-                            audio = self.recognizer.listen(source, timeout=1,
-                                                           phrase_time_limit=8)
-                        except sr.WaitTimeoutError:
-                            continue
-                        # Не распознаём собственный голос ассистента
-                        if (self.speaker.busy.is_set() or self.speaker.finished_at > started
-                                or self.paused.is_set()):
-                            continue
-                        try:
-                            self.audio.put_nowait(audio)
-                        except queue.Full:
-                            log.warning("Распознавание не успевает, фраза пропущена")
-            except Exception as exc:
-                # Нет микрофона, он отключён, занят или не установлен PyAudio
-                log.error("Микрофон: %r", exc)
-                self.status("Микрофон не найден. Повтор через 5 с", "#f87171")
-                self.stop.wait(5)
-
-    def recognize(self, audio):
-        if self.config["engine"] == "vosk":
-            if self.load_vosk():
-                return self.recognize_vosk(audio)
-            self.status("Нет модели Vosk — использую Google", "#fbbf24")
-        try:
-            return self.recognizer.recognize_google(audio, language="ru-RU")
-        except (sr.RequestError, TimeoutError, OSError) as exc:
-            log.warning("Google недоступен: %s", exc)
-            if self.load_vosk():
-                return self.recognize_vosk(audio)
-            self.status("Нет связи с сервисом распознавания", "#f87171")
-            return ""
-
-    def recognize_vosk(self, audio):
+    def new_recognizer(self):
+        if not self.vosk_model:
+            return None
         from vosk import KaldiRecognizer
-        rec = KaldiRecognizer(self.vosk_model, 16000)
-        rec.AcceptWaveform(audio.get_raw_data(convert_rate=16000, convert_width=2))
-        return json.loads(rec.FinalResult()).get("text", "")
+        return KaldiRecognizer(self.vosk_model, self.RATE)
+
+    def listen_loop(self):
+        self.status("Загружаю распознавание…", "wait")
+        self.load_vosk()
+        while not self.stop.is_set():
+            audio = None
+            try:
+                self.restart.clear()
+                audio = pyaudio.PyAudio()
+                name = self.config["microphone_name"]
+                index = list_microphones().get(name) if name else None
+                stream = audio.open(format=pyaudio.paInt16, channels=1, rate=self.RATE,
+                                    input=True, input_device_index=index,
+                                    frames_per_buffer=self.CHUNK)
+                log.info("Микрофон открыт: %s", name or "по умолчанию")
+                self.status("Слушаю вас")
+                self.capture(stream)
+                stream.close()
+            except Exception as exc:
+                log.error("Микрофон: %r", exc)
+                self.status("Не удаётся открыть микрофон", "error")
+                self.restart.wait(4)
+            finally:
+                if audio:
+                    audio.terminate()
+
+    def capture(self, stream):
+        rec = self.new_recognizer()
+        buffer = []                    # блоки текущей фразы
+        history = deque(maxlen=5)      # полсекунды до начала речи
+        noise, silence, speaking = 100.0, 0, False
+        dead_since, dead = time.monotonic(), False
+
+        while not (self.stop.is_set() or self.restart.is_set()):
+            data = stream.read(self.CHUNK, exception_on_overflow=False)
+            peak = max(map(abs, array.array("h", data)), default=0)
+            self.ui.put(("level", peak))
+
+            # Полная тишина значит, что Windows или кнопка на микрофоне его глушат
+            if peak > 30:
+                dead_since = time.monotonic()
+                if dead:
+                    dead = False
+                    self.status("Слушаю вас")
+            elif not dead and time.monotonic() - dead_since > 4:
+                dead = True
+                self.status("Микрофон молчит: выберите другой ниже", "error")
+
+            if self.paused.is_set() or self.speaker.busy.is_set():
+                if buffer or history:  # не распознаём собственный голос
+                    buffer, speaking = [], False
+                    history.clear()
+                    rec = self.new_recognizer()
+                continue
+
+            if rec:
+                if not buffer:
+                    history.append(data)
+                done = rec.AcceptWaveform(data)
+                partial = "" if done else json.loads(rec.PartialResult())["partial"]
+                if partial:
+                    if not buffer:
+                        buffer = list(history)
+                    else:
+                        buffer.append(data)
+                    self.ui.put(("heard", partial + "…"))
+                elif buffer:
+                    buffer.append(data)
+                if done or len(buffer) > 100:  # не длиннее 10 секунд
+                    text = json.loads(rec.Result() if done else rec.FinalResult())["text"]
+                    if text:
+                        self.push(b"".join(buffer or history), text)
+                    buffer = []
+                    history.clear()
+            else:  # запасной вариант без модели: фразы по громкости
+                loud = peak > max(noise * 2.5, 250)
+                if loud:
+                    if not speaking:
+                        buffer, speaking = list(history), True
+                    silence = 0
+                elif speaking:
+                    silence += 1
+                else:
+                    noise = noise * 0.95 + peak * 0.05
+                history.append(data)
+                if speaking:
+                    buffer.append(data)
+                    if silence > 8 or len(buffer) > 100:
+                        self.push(b"".join(buffer), "")
+                        buffer, speaking = [], False
+
+    def push(self, raw, offline_text):
+        try:
+            self.phrases.put_nowait((raw, offline_text))
+        except queue.Full:
+            log.warning("Распознавание не успевает, фраза пропущена")
+
+    def recognize(self, raw, offline_text):
+        """Google точнее; при любой проблеме берём результат Vosk."""
+        if self.config["engine"] != "vosk" and time.monotonic() > self.google_retry_at:
+            try:
+                return self.recognizer.recognize_google(
+                    sr.AudioData(raw, self.RATE, 2), language="ru-RU")
+            except sr.UnknownValueError:
+                pass
+            except Exception as exc:
+                log.warning("Google недоступен: %r", exc)
+                self.google_retry_at = time.monotonic() + 60
+        return offline_text
 
     def recognize_loop(self):
         while not self.stop.is_set():
             try:
-                audio = self.audio.get(timeout=0.5)
+                raw, offline_text = self.phrases.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
-                text = self.recognize(audio)
+                text = self.recognize(raw, offline_text)
                 if text:
-                    self.status("Слушаю…")
+                    log.info("Услышано: %s", text)
                     self.commands.put(("voice", text))
-            except sr.UnknownValueError:
-                pass  # шум или неразборчивая речь
             except Exception:
                 log.exception("Ошибка распознавания")
 
 
 # ───────────────────────── Интерфейс ─────────────────────────
 
+BG, CARD, BORDER = "#0a0e1a", "#131a2c", "#232d47"
+TEXT, MUTED, ACCENT = "#eef2ff", "#7c89a8", "#4f8cff"
+STATES = {  # состояние → два цвета сферы
+    "listen": ((56, 189, 248), (99, 102, 241)),
+    "speak": ((192, 132, 252), (236, 72, 153)),
+    "wait": ((251, 191, 36), (249, 115, 22)),
+    "error": ((248, 113, 113), (190, 24, 93)),
+    "pause": ((100, 116, 139), (51, 65, 85)),
+}
+
+
+def render_orb(state, phase, size=150):
+    """Сглаженная светящаяся сфера: рисуем крупно и уменьшаем."""
+    s = size * 2
+    center = s / 2
+    first, second = STATES[state]
+    wave = (math.sin(phase * 2 * math.pi) + 1) / 2
+    background = Image.new("RGBA", (s, s), BG)
+
+    def circle(radius):
+        return (center - radius, center - radius, center + radius, center + radius)
+
+    glow = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    ImageDraw.Draw(glow).ellipse(circle(s * (0.27 + 0.04 * wave)), fill=first + (150,))
+    background.alpha_composite(glow.filter(ImageFilter.GaussianBlur(s * 0.085)))
+
+    gradient = Image.linear_gradient("L").resize((s, s)).rotate(35 + 360 * phase)
+    ball = Image.composite(Image.new("RGBA", (s, s), second + (255,)),
+                           Image.new("RGBA", (s, s), first + (255,)), gradient)
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).ellipse(circle(s * (0.245 + 0.012 * wave)), fill=255)
+    background.paste(ball, (0, 0), mask)
+
+    shine = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    ImageDraw.Draw(shine).ellipse((s * 0.36, s * 0.30, s * 0.55, s * 0.45),
+                                  fill=(255, 255, 255, 110))
+    background.alpha_composite(shine.filter(ImageFilter.GaussianBlur(s * 0.035)))
+
+    ring = ImageDraw.Draw(background)
+    for i in range(3):
+        start = 360 * phase + i * 120
+        ring.arc(circle(s * 0.335), start, start + 65, fill=first + (200,), width=4)
+    return background.resize((size, size), Image.LANCZOS)
+
+
 class App(ctk.CTk):
-    WIDTH, HEIGHT = 370, 520
-    BG, CARD, ACCENT = "#0b1020", "#141b31", "#22d3ee"
+    WIDTH, HEIGHT = 400, 640
 
     def __init__(self, config):
-        super().__init__(fg_color=self.BG)
+        super().__init__(fg_color=BG)
+        self.config_data = config
         self.title("Джарвис")
         self.overrideredirect(True)  # окно без стандартной рамки
         self.attributes("-topmost", True)
@@ -668,69 +805,123 @@ class App(ctk.CTk):
         self.visible = True
         self.last_decision = None
         self.override = (True, 0)  # «покажись» / «скройся»: (видимость, до когда)
-        self.status_color = self.ACCENT
-        self.pulse = 0
+        self.state_name = "wait"
+        self.frames = {}
+        self.frame_no = 0
+        self.level = 0.0
+        self.bubbles = []
 
-        self.build_ui(config)
+        self.build_ui()
         self.place_window()
+        self.append_log("Джарвис", "Привет! Скажите «Джарвис, что ты умеешь».")
 
         self.speaker.start()
         self.executor.start()
         self.voice.start()
         self.after(100, self.process_queue)
+        self.after(300, self.round_corners)
         self.after(600, self.check_visibility)
-        self.after(50, self.animate)
+        self.after(60, self.animate)
 
-    def build_ui(self, config):
+    def button(self, parent, text, command, **options):
+        style = {"fg_color": CARD, "hover_color": BORDER, "text_color": TEXT,
+                 "corner_radius": 16, "height": 32, "font": ("Segoe UI", 12)}
+        style.update(options)
+        return ctk.CTkButton(parent, text=text, command=command, **style)
+
+    def build_ui(self):
+        # Порядок важен: нижние элементы упаковываются раньше чата
         header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=16, pady=(12, 0))
-        title = ctk.CTkLabel(header, text="J A R V I S", text_color=self.ACCENT,
-                             font=("Segoe UI", 18, "bold"))
+        header.pack(fill="x", padx=18, pady=(14, 0))
+        title = ctk.CTkLabel(header, text="Джарвис", text_color=TEXT,
+                             font=("Segoe UI Semibold", 20))
         title.pack(side="left")
-        ctk.CTkButton(header, text="✕", width=30, height=30, fg_color="transparent",
-                      hover_color="#7f1d1d", command=self.quit_app).pack(side="right")
+        self.button(header, "✕", self.quit_app, width=32, fg_color=BG,
+                    hover_color="#8b1e3f").pack(side="right")
         for widget in (header, title):  # перетаскивание за заголовок
             widget.bind("<ButtonPress-1>", self.start_drag)
             widget.bind("<B1-Motion>", self.drag)
 
-        self.canvas = ctk.CTkCanvas(self, width=150, height=110, bg=self.BG,
-                                    highlightthickness=0)
-        self.canvas.pack()
-        self.status_label = ctk.CTkLabel(self, text="Запуск…", text_color="#94a3b8")
+        self.orb = ctk.CTkLabel(self, text="")
+        self.orb.pack()
+        self.status_label = ctk.CTkLabel(self, text="Запуск…", text_color=TEXT, height=22,
+                                         font=("Segoe UI Semibold", 14))
         self.status_label.pack()
-        ctk.CTkLabel(self, text=f"Скажите «{config['wake_words'][0].title()}, открой калькулятор»",
-                     text_color="#64748b", font=("Segoe UI", 11)).pack()
+        self.heard_label = ctk.CTkLabel(self, text="Здесь появится то, что я слышу",
+                                        text_color=MUTED, height=34, wraplength=360,
+                                        font=("Segoe UI", 11))
+        self.heard_label.pack()
 
-        self.log_box = ctk.CTkTextbox(self, fg_color=self.CARD, corner_radius=12,
-                                      wrap="word", font=("Segoe UI", 12))
-        self.log_box.pack(fill="both", expand=True, padx=16, pady=8)
-        self.log_box.configure(state="disabled")
-
-        self.confirm_frame = ctk.CTkFrame(self, fg_color="#3b1d24", corner_radius=12)
-        self.confirm_label = ctk.CTkLabel(self.confirm_frame, text="")
-        self.confirm_label.pack(pady=(6, 2))
-        buttons = ctk.CTkFrame(self.confirm_frame, fg_color="transparent")
-        buttons.pack(pady=(0, 8))
-        for text, value, color in (("Да", "да", "#dc2626"), ("Нет", "нет", "#334155")):
-            ctk.CTkButton(buttons, text=text, width=90, fg_color=color,
-                          command=lambda v=value: self.executor.queue.put(("text", v))
-                          ).pack(side="left", padx=4)
+        # Выбор микрофона и индикатор громкости
+        mic = ctk.CTkFrame(self, fg_color=CARD, corner_radius=14)
+        mic.pack(fill="x", padx=18, pady=(2, 0))
+        try:
+            names = list(list_microphones())
+        except Exception:
+            log.exception("Не удалось получить список микрофонов")
+            names = []
+        default = "Микрофон по умолчанию"
+        self.mic_menu = ctk.CTkOptionMenu(
+            mic, values=[default] + names, command=self.choose_microphone,
+            fg_color=CARD, button_color=CARD, button_hover_color=BORDER,
+            dropdown_fg_color=CARD, text_color=TEXT, dynamic_resizing=False,
+            font=("Segoe UI", 12))
+        self.mic_menu.set(self.config_data["microphone_name"] or default)
+        self.mic_menu.pack(side="left", fill="x", expand=True, padx=6, pady=(6, 2))
+        self.button(mic, "Доступ", lambda: os.startfile("ms-settings:privacy-microphone"),
+                    width=70, height=28, fg_color=BORDER
+                    ).pack(side="right", padx=8, pady=(6, 2))
+        self.meter = ctk.CTkProgressBar(self, height=5, fg_color=CARD, progress_color=ACCENT)
+        self.meter.set(0)
+        self.meter.pack(fill="x", padx=30, pady=(5, 0))
 
         self.bottom = ctk.CTkFrame(self, fg_color="transparent")
-        self.bottom.pack(fill="x", padx=16, pady=(0, 14))
-        self.entry = ctk.CTkEntry(self.bottom, placeholder_text="Команда текстом…")
+        self.bottom.pack(side="bottom", fill="x", padx=18, pady=(4, 16))
+        self.entry = ctk.CTkEntry(self.bottom, placeholder_text="Напишите команду…",
+                                  height=40, corner_radius=20, fg_color=CARD,
+                                  border_color=BORDER, text_color=TEXT)
         self.entry.pack(side="left", fill="x", expand=True)
         self.entry.bind("<Return>", self.send_text)
-        self.pause_button = ctk.CTkButton(self.bottom, text="Пауза", width=80,
-                                          command=self.toggle_pause)
+        self.pause_button = self.button(self.bottom, "❚❚", self.toggle_pause, width=40,
+                                        height=40, corner_radius=20, fg_color=ACCENT)
         self.pause_button.pack(side="left", padx=(8, 0))
+
+        chips = ctk.CTkFrame(self, fg_color="transparent")
+        chips.pack(side="bottom", fill="x", padx=15)
+        for text, command in (("Помощь", "что ты умеешь"), ("Погода", "погода"),
+                              ("Браузер", "открой браузер"), ("Время", "который час")):
+            self.button(chips, text, lambda c=command: self.executor.queue.put(("text", c)),
+                        width=60).pack(side="left", expand=True, fill="x", padx=3)
+
+        self.confirm_frame = ctk.CTkFrame(self, fg_color="#35172a", corner_radius=14)
+        self.confirm_label = ctk.CTkLabel(self.confirm_frame, text="", text_color=TEXT)
+        self.confirm_label.pack(pady=(6, 2))
+        row = ctk.CTkFrame(self.confirm_frame, fg_color="transparent")
+        row.pack(pady=(0, 8))
+        for text, value, color in (("Да", "да", "#e11d48"), ("Нет", "нет", BORDER)):
+            self.button(row, text, lambda v=value: self.executor.queue.put(("text", v)),
+                        width=100, fg_color=color).pack(side="left", padx=4)
+
+        self.chat = ctk.CTkScrollableFrame(self, fg_color=BG, height=80,
+                                           scrollbar_button_color=BORDER)
+        self.chat.pack(fill="both", expand=True, padx=8, pady=6)
+
+    def round_corners(self):
+        try:  # скруглённые углы Windows 11 (в Windows 10 просто игнорируется)
+            hwnd = win32gui.GetAncestor(self.winfo_id(), win32con.GA_ROOT)
+            preference = ctypes.c_int(2)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd), 33, ctypes.byref(preference), 4)
+        except OSError:
+            pass
 
     def place_window(self):
         area = win32api.GetMonitorInfo(win32api.MonitorFromPoint((0, 0), 1))["Work"]
         scale = self._get_window_scaling()
+        height = min(self.HEIGHT, int((area[3] - area[1]) / scale) - 30)
         x = area[2] - int(self.WIDTH * scale) - 20
-        y = max(area[1], area[3] - int(self.HEIGHT * scale) - 20)
-        self.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+        y = max(area[1], area[3] - int(height * scale) - 20)
+        self.geometry(f"{self.WIDTH}x{height}+{x}+{y}")
 
     def start_drag(self, event):
         self.drag_offset = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
@@ -738,6 +929,11 @@ class App(ctk.CTk):
     def drag(self, event):
         dx, dy = self.drag_offset
         self.geometry(f"+{event.x_root - dx}+{event.y_root - dy}")
+
+    def choose_microphone(self, name):
+        self.config_data["microphone_name"] = "" if name.endswith("по умолчанию") else name
+        save_config(self.config_data)
+        self.voice.restart.set()
 
     def send_text(self, _event=None):
         text = self.entry.get().strip()
@@ -748,39 +944,46 @@ class App(ctk.CTk):
     def toggle_pause(self):
         if self.voice.paused.is_set():
             self.voice.paused.clear()
-            self.pause_button.configure(text="Пауза")
-            self.set_status("Слушаю…", self.ACCENT)
+            self.pause_button.configure(text="❚❚")
+            self.set_status("Слушаю вас", "listen")
         else:
             self.voice.paused.set()
-            self.pause_button.configure(text="Слушать")
-            self.set_status("Микрофон на паузе", "#64748b")
+            self.pause_button.configure(text="▶")
+            self.set_status("Микрофон на паузе", "pause")
 
-    def set_status(self, text, color):
-        self.status_color = color
+    def set_status(self, text, state):
+        self.state_name = state
         self.status_label.configure(text=text)
 
     def append_log(self, who, text):
-        self.log_box.configure(state="normal")
-        self.log_box.insert("end", f"{who}: {text}\n\n")
-        # храним только последние строки, чтобы журнал не рос бесконечно
-        if int(self.log_box.index("end-1c").split(".")[0]) > 200:
-            self.log_box.delete("1.0", "50.0")
-        self.log_box.see("end")
-        self.log_box.configure(state="disabled")
+        mine = who == "Вы"
+        bubble = ctk.CTkLabel(self.chat, text=text, justify="left", wraplength=270,
+                              fg_color=ACCENT if mine else CARD, text_color=TEXT,
+                              corner_radius=14, font=("Segoe UI", 12))
+        bubble.pack(anchor="e" if mine else "w", padx=4, pady=3, ipadx=4, ipady=5)
+        self.bubbles.append(bubble)
+        if len(self.bubbles) > 40:
+            self.bubbles.pop(0).destroy()
+        self.after(50, lambda: self.chat._parent_canvas.yview_moveto(1.0))
 
     def process_queue(self):
         try:
-            while True:
+            for _ in range(100):
                 kind, *data = self.ui_queue.get_nowait()
                 if kind == "log":
                     self.append_log(*data)
+                elif kind == "level":
+                    self.level = max(self.level * 0.7, min(1.0, math.sqrt(data[0] / 12000)))
+                    self.meter.set(self.level)
+                elif kind == "heard":
+                    self.heard_label.configure(text=data[0][-110:])
                 elif kind == "status" and not self.voice.paused.is_set():
                     self.set_status(*data)
                 elif kind == "confirm":
                     if data[0]:
                         self.confirm_label.configure(text=data[0])
-                        self.confirm_frame.pack(fill="x", padx=16, pady=(0, 8),
-                                                before=self.bottom)
+                        self.confirm_frame.pack(side="bottom", fill="x", padx=18, pady=6,
+                                                before=self.chat)
                     else:
                         self.confirm_frame.pack_forget()
                 elif kind in ("show", "hide"):
@@ -789,7 +992,7 @@ class App(ctk.CTk):
                     self.after(2000, self.quit_app)
         except queue.Empty:
             pass
-        self.after(100, self.process_queue)
+        self.after(60, self.process_queue)
 
     def check_visibility(self):
         try:
@@ -811,14 +1014,14 @@ class App(ctk.CTk):
 
     def animate(self):
         if self.visible:
-            self.pulse = (self.pulse + 1) % 40
-            wave = abs(self.pulse - 20) / 20
-            self.canvas.delete("all")
-            for radius, width in ((34 + 14 * wave, 1), (30 + 6 * wave, 2)):
-                self.canvas.create_oval(75 - radius, 55 - radius, 75 + radius, 55 + radius,
-                                        outline=self.status_color, width=width)
-            self.canvas.create_oval(55, 35, 95, 75, fill=self.status_color, outline="")
-        self.after(50, self.animate)
+            state = "speak" if self.speaker.busy.is_set() else self.state_name
+            self.frame_no = (self.frame_no + 1) % 36
+            key = (state, self.frame_no)
+            if key not in self.frames:  # кадр рисуется один раз и кэшируется
+                image = render_orb(state, self.frame_no / 36, 225)
+                self.frames[key] = ctk.CTkImage(image, image, size=(150, 150))
+            self.orb.configure(image=self.frames[key])
+        self.after(60, self.animate)
 
     def quit_app(self):
         self.voice.stop.set()
@@ -831,10 +1034,11 @@ def selftest():
         sr.audio.get_flac_converter()  # нужен для Google-распознавания
         engine = VoiceEngine(dict(DEFAULT_CONFIG), queue.Queue(), queue.Queue(), None)
         assert engine.load_vosk(), "модель Vosk не загрузилась"
+        assert engine.new_recognizer() is not None
         assert normalize("Таймер на двадцать пять минут!") == "таймер на 25 минут"
         assert normalize("в восемнадцать тридцать") == "в 18 30"
         assert calculate("25 умножить на 4") == 100
-        import pyaudio  # noqa: F401
+        assert render_orb("listen", 0.5).size == (150, 150)
         log.info("Самопроверка пройдена")
         return 0
     except Exception:
@@ -849,7 +1053,8 @@ def main():
     # Защита от повторного запуска (иначе команды выполнялись бы дважды)
     mutex = win32event.CreateMutex(None, False, "JarvisVoiceAssistantMutex")
     if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
-        ctypes.windll.user32.MessageBoxW(0, "Ассистент уже запущен.", "Джарвис", 0x40)
+        ctypes.windll.user32.MessageBoxW(
+            0, "Ассистент уже запущен. Сначала закройте его.", "Джарвис", 0x40)
         return
     ctk.set_appearance_mode("dark")
     try:
