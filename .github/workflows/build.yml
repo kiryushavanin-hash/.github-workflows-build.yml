@@ -1,0 +1,44 @@
+name: Build Jarvis.exe
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ["*.py", "requirements.txt", ".github/workflows/build.yml"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install libraries
+        run: pip install -r requirements.txt pyinstaller
+
+      - name: Download Russian speech model
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://alphacephei.com/vosk/models/vosk-model-small-ru-0.22.zip -OutFile model.zip
+          Expand-Archive model.zip -DestinationPath .
+          Rename-Item vosk-model-small-ru-0.22 model
+
+      - name: Build exe
+        run: >
+          pyinstaller --onefile --noconsole --name Jarvis
+          --collect-all customtkinter --collect-all vosk --collect-all speech_recognition
+          --hidden-import win32timezone --add-data "model;model" assistant.py
+
+      - name: Self-test
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\Jarvis.exe -ArgumentList "--selftest" -Wait -PassThru
+          Get-Content dist\assistant.log -Encoding UTF8
+          if ($p.ExitCode -ne 0) { exit 1 }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis
+          path: dist/Jarvis.exe
