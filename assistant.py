@@ -56,6 +56,7 @@ except ImportError as exc:
     ctypes.windll.user32.MessageBoxW(0, message, "Джарвис", 0x10)
     sys.exit(1)
 
+from agent import Brain, BrainError, Narrator, clean_speech_text
 from skills import (BASE_DIR, Skills, calculate, confirmed_action, press_combo,
                     words_to_numbers)
 
@@ -77,6 +78,18 @@ DEFAULT_CONFIG = {
     "browser": "chrome",          # chrome / msedge / firefox
     "dota_path": "",              # пусто = запуск через Steam
     "city": "Москва",             # город для прогноза погоды
+    # Голос: auto — нейроголос Edge, а без интернета системный голос Windows
+    "voice_engine": "auto",       # auto / edge / system
+    "voice": "ru-RU-DmitryNeural",  # женский: ru-RU-SvetlanaNeural
+    "voice_rate": "+0%",
+    # ИИ для свободных вопросов. Ключ: openrouter.ai → Keys → Create key.
+    # Подходит и локальная модель: base_url http://localhost:11434/v1 (Ollama).
+    "llm": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "api_key": "",
+        "model": "",              # например meta-llama/llama-3.3-70b-instruct:free
+        "temperature": 0.4,
+    },
     "custom_apps": [
         # Пример: {"aliases": ["фотошоп"], "target": "C:\\Path\\Photoshop.exe"}
     ],
@@ -198,43 +211,6 @@ class VisibilityDetector:
             return None  # окно успело закрыться
 
 
-# ───────────────────────── Озвучка ─────────────────────────
-
-class Speaker(threading.Thread):
-    def __init__(self, enabled):
-        super().__init__(daemon=True, name="speaker")
-        self.enabled = enabled
-        self.queue = queue.Queue()
-        self.busy = threading.Event()
-
-    def say(self, text):
-        if self.enabled:
-            self.busy.set()
-            self.queue.put(text)
-
-    def run(self):
-        pythoncom.CoInitialize()  # COM нужно инициализировать в каждом потоке
-        try:
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
-            for token in voice.GetVoices():
-                if "russian" in token.GetDescription().lower():
-                    voice.Voice = token
-                    break
-        except Exception:
-            log.exception("Синтез речи недоступен")
-            self.enabled = False
-            self.busy.clear()
-            return
-        while True:
-            text = self.queue.get()
-            try:
-                voice.Speak(text)
-            except Exception:
-                log.exception("Ошибка озвучки")
-            if self.queue.empty():
-                self.busy.clear()
-
-
 # ───────────────────────── Команды ─────────────────────────
 
 SITES = {
@@ -276,12 +252,42 @@ class CommandExecutor(threading.Thread):
         self.awaiting_until = 0      # после одного «Джарвис» ждём команду
         self.last_reply = ""
         self.skills = Skills(self)
+        self.brain = Brain(self)
+        self._ai_depth = 0  # защита от рекурсии «ИИ → команда → ИИ»
 
     def reply(self, text):
         self.last_reply = text
         log.info("Ответ: %s", text)
         self.ui.put(("log", "Джарвис", text))
         self.speaker.say(text)
+
+    def note(self, text):
+        """Тихое сообщение в окно, без озвучки."""
+        self.last_reply = text
+        self.ui.put(("log", "Джарвис", text))
+
+    def ask_ai(self, text):
+        """Свободный вопрос к LLM; её команды выполняем в том же потоке."""
+        if not self.brain.enabled():
+            self.reply("Не понимаю эту команду. Для свободных вопросов впишите ключ ИИ "
+                       "в настройки, файл config точка json.")
+            return
+        self._ai_depth += 1
+        self.ui.put(("status", "Думаю…", "wait"))
+        try:
+            spoken, commands = self.brain.ask(text)
+        except BrainError as exc:
+            log.error("ИИ недоступен: %s", exc)
+            self.reply("Не смог связаться с ИИ. Проверьте интернет, ключ и модель.")
+            return
+        finally:
+            self._ai_depth -= 1
+            self.ui.put(("status", "Слушаю вас", "listen"))
+        if spoken:
+            self.reply(spoken)
+        for command in commands:
+            log.info("Команда от ИИ: %s", command)
+            self.execute(normalize(command))
 
     def run(self):
         pythoncom.CoInitialize()
@@ -358,6 +364,29 @@ class CommandExecutor(threading.Thread):
 
         if self.skills.handle(cmd):
             return
+        # Память о пользователе, смена голоса и «замолчи» — до общего разбора
+        if match := re.match(r"^(?:запомни|запиши в память)\b[,:]?\s*(.+)", cmd):
+            self.brain.remember(match.group(1))
+            self.reply("Запомнил.")
+            return
+        if has(r"^(что ты помнишь|что ты обо мне знаешь|что в памяти)$"):
+            self.reply("Я помню: " + "; ".join(self.brain.memory) if self.brain.memory
+                       else "Пока ничего о вас не запомнил.")
+            return
+        if match := re.match(r"^(?:забудь|удали из памяти)\b[,:]?\s*(.+)", cmd):
+            self.reply("Убрал из памяти." if self.brain.forget(match.group(1))
+                       else "Не нашёл такого в памяти.")
+            return
+        if match := re.search(r"голос (женский|мужской)", cmd):
+            self.config["voice"] = ("ru-RU-SvetlanaNeural"
+                                    if match.group(1) == "женский" else "ru-RU-DmitryNeural")
+            save_config(self.config)
+            self.reply("Хорошо, теперь я говорю этим голосом.")
+            return
+        if has(r"^(замолчи|стоп говори|хватит говорить)$"):
+            self.speaker.stop()
+            self.note("Молчу.")
+            return
         # Поиск проверяется первым: в запросе могут быть слова других команд
         if search := re.match(
                 r"(?:найди|поищи|загугли)(?: (?:в|на) (ютубе|ютуб|youtube|интернете|гугле))? (.+)",
@@ -401,8 +430,10 @@ class CommandExecutor(threading.Thread):
             self.reply(f"Сегодня {datetime.now():%d.%m.%Y}.")
         elif match := re.search(rf"\b{VERBS}\b\s*(.*)", cmd):
             self.open_target(match.group(1))
+        elif self._ai_depth:
+            self.reply("С этой командой не справился.")
         else:
-            self.reply("Не понимаю эту команду.")
+            self.ask_ai(cmd)  # свободный вопрос или просьба к ИИ
 
     def open_target(self, target):
         if not target:
@@ -798,7 +829,7 @@ class App(ctk.CTk):
         self.attributes("-alpha", float(config["opacity"]))
 
         self.ui_queue = queue.Queue()
-        self.speaker = Speaker(config["voice_replies"])
+        self.speaker = Narrator(config, config["voice_replies"])
         self.executor = CommandExecutor(config, self.ui_queue, self.speaker)
         self.voice = VoiceEngine(config, self.ui_queue, self.executor.queue, self.speaker)
         self.detector = VisibilityDetector(config["strict_visibility"])
@@ -1039,6 +1070,24 @@ def selftest():
         assert normalize("в восемнадцать тридцать") == "в 18 30"
         assert calculate("25 умножить на 4") == 100
         assert render_orb("listen", 0.5).size == (150, 150)
+
+        class Stub:  # заготовка исполнителя для проверки мозга
+            pass
+
+        stub = Stub()
+        stub.config = dict(DEFAULT_CONFIG)
+        stub.ui = queue.Queue()
+        brain = Brain(stub)
+        assert not brain.enabled(), "ИИ без ключа не должен включаться"
+        brain.remember("тест")
+        assert brain.forget("тест") == 1
+        spoken, commands = " ", []
+        content = 'Сейчас включу.\nCMD: включи калькулятор\nCMD: который час'
+        for line in content.splitlines():
+            if line.startswith("CMD: "):
+                commands.append(line[5:])
+        assert commands == ["включи калькулятор", "который час"]
+        assert clean_speech_text("**Привет** 😀 https://ya.ru") == "Привет ссылка"
         log.info("Самопроверка пройдена")
         return 0
     except Exception:

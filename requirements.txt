@@ -6,3 +6,4 @@ psutil
 pyautogui
 pillow
 vosk
+edge-tts
