@@ -2,10 +2,11 @@
 """Голос и ИИ-мозг Джарвиса.
 
 Narrator — озвучка в порядке приоритета:
-    edge   — нейроголоса Microsoft Edge (самый живой голос, нужен интернет);
-    google — запасной онлайн-голос Google (без библиотек, нужен интернет);
-    system — системный голос Windows (SAPI), работает всегда.
-Если движок упал, причина пишется в журнал, а движок ставится на паузу.
+    edge   — нейроголоса Microsoft Edge (Дмитрий / Светлана);
+    polly  — нейроголоса Amazon Polly через StreamElements (Максим / Татьяна);
+    google — запасной голос Google;
+    system — системный голос Windows (SAPI) с выбором по полу.
+Первый сработавший движок и озвучивает фразу, остальные — резерв.
 Brain    — свободные вопросы через OpenAI-совместимый API и долгая память.
 """
 
@@ -21,7 +22,6 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
-from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
@@ -37,11 +37,17 @@ MEMORY_PATH = BASE_DIR / "memory.json"
 MCI_ALIAS = "jarvis_tts"
 PLAYBACK = threading.Lock()     # MCI работает с одним файлом за раз
 COOLDOWN = 120                  # секунд: сколько не пробуем упавший движок
-BASE_ORDER = {"auto": ("edge", "google", "system"), "edge": ("edge", "system"),
-              "google": ("google", "system"), "system": ("system",)}
+
 GOOGLE_TTS = "https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=ru&q="
+POLLY_TTS = "https://api.streamelements.com/kappa/v2/speech?voice={voice}&text={text}"
 BROWSER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                  "(KHTML, like Gecko) Chrome/125.0 Safari/537.36")
+EDGE_VOICES = {"male": "ru-RU-DmitryNeural", "female": "ru-RU-SvetlanaNeural"}
+POLLY_VOICES = {"male": "Maxim", "female": "Tatyana"}
+BASE_ORDER = {"auto": ("edge", "polly", "google", "system"),
+              "edge": ("edge", "system"), "polly": ("polly", "system"),
+              "google": ("google", "system"), "system": ("system",)}
+ENGINES = ("edge", "polly", "google", "system")
 
 
 def _mci(command):
@@ -70,6 +76,24 @@ def split_speech(text, limit=170):
     return chunks or [text]
 
 
+def list_sapi_voices():
+    """Описания установленных голосов Windows для списка в настройках."""
+    names = []
+    try:
+        pythoncom.CoInitialize()
+        tokens = win32com.client.Dispatch("SAPI.SpVoice").GetVoices()
+        for index in range(tokens.Count):
+            token = tokens.Item(index)
+            try:
+                gender = str(token.GetAttribute("Gender") or "")
+            except Exception:
+                gender = ""
+            names.append(f"{token.GetDescription()} — {gender or 'пол неизвестен'}")
+    except Exception:
+        log.exception("Не удалось получить список голосов SAPI")
+    return names
+
+
 class Narrator(threading.Thread):
     """Озвучка в отдельном потоке, чтобы не задерживать интерфейс."""
 
@@ -79,10 +103,12 @@ class Narrator(threading.Thread):
         self.enabled = enabled
         self.queue = queue.Queue()
         self.busy = threading.Event()
+        self.finished_at = 0.0
         self.last_error = ""
         self.engine_used = ""
         self._failed = {}          # движок → время, до которого не пробуем
         self._sapi = None
+        self._sapi_key = None
         self._path = os.path.join(tempfile.gettempdir(), f"jarvis_tts_{os.getpid()}.mp3")
 
     # — Очередь фраз —
@@ -111,7 +137,11 @@ class Narrator(threading.Thread):
                 self._sapi.Speak("", 3)  # асинхронно + очистить очередь SAPI
             except Exception:
                 log.exception("Не удалось остановить системный голос")
+        self.finished_at = time.monotonic()
         self.busy.clear()
+
+    def reset_failures(self):
+        self._failed.clear()
 
     def run(self):
         pythoncom.CoInitialize()  # COM нужно инициализировать в каждом потоке
@@ -123,6 +153,7 @@ class Narrator(threading.Thread):
             except Exception:
                 log.exception("Ошибка озвучки")
             if self.queue.empty():
+                self.finished_at = time.monotonic()
                 self.busy.clear()
 
     # — Системный голос (запасной) —
@@ -131,10 +162,6 @@ class Narrator(threading.Thread):
     def _init_sapi():
         try:
             voice = win32com.client.Dispatch("SAPI.SpVoice")
-            russian = [t for t in voice.GetVoices()
-                       if "russian" in t.GetDescription().lower()]
-            if russian:
-                voice.Voice = russian[0]
             voice.Rate = 1
             voice.Volume = 100
             return voice
@@ -142,19 +169,65 @@ class Narrator(threading.Thread):
             log.exception("Системный голос недоступен")
             return None
 
+    def _gender(self):
+        value = str(self.config.get("voice_gender", "male")).lower()
+        return "female" if value.startswith("fem") or value == "женский" else "male"
+
+    def _select_sapi_voice(self):
+        """Берём голос из настроек, иначе русский нужного пола."""
+        key = (self.config.get("sapi_voice", ""), self._gender())
+        if key == self._sapi_key or self._sapi is None:
+            return
+        wanted, gender = key
+        tokens = self._sapi.GetVoices()
+        items = []
+        try:
+            for index in range(tokens.Count):
+                token = tokens.Item(index)
+                try:
+                    voice_gender = str(token.GetAttribute("Gender") or "").lower()
+                except Exception:
+                    voice_gender = ""
+                try:
+                    language = str(token.GetAttribute("Language") or "").lower()
+                except Exception:
+                    language = ""
+                items.append((token, token.GetDescription(), voice_gender, language))
+        except Exception:
+            log.exception("Не удалось прочитать голоса SAPI")
+        chosen = next((token for token, desc, *_ in items if desc == wanted), None)
+        if chosen is None and items:
+            russian = [item for item in items if "russian" in item[1].lower()
+                       or "804" in item[3] or "419" in item[3] or "ru" in item[1].lower()]
+            pool = russian or items
+            chosen = next((item[0] for item in pool if item[2] == gender), pool[0][0])
+        if chosen is not None:
+            try:
+                self._sapi.Voice = chosen
+            except Exception:
+                log.exception("Не удалось выбрать голос SAPI")
+        self._sapi_key = key
+        log.info("Системный голос: %s", chosen.GetDescription() if chosen is not None else "?")
+
     def _speak_system(self, text):
         if self._sapi is None:
             self._sapi = self._init_sapi()
         if self._sapi is None:
-            raise RuntimeError("в Windows не найден русский голос SAPI")
+            raise RuntimeError("в Windows не найден голос SAPI")
+        self._select_sapi_voice()
         self._sapi.Speak(text)
 
     # — Онлайн-голоса —
 
     def _candidates(self):
         mode = str(self.config.get("voice_engine", "auto")).lower()
+        order = BASE_ORDER.get(mode, BASE_ORDER["auto"])
+        # у голоса Google нет мужского варианта: в режиме «авто» не подставляем
+        # его вместо выбранного мужского, а идём к системному голосу
+        if mode == "auto" and self._gender() == "male":
+            order = tuple(engine for engine in order if engine != "google")
         now = time.monotonic()
-        return [engine for engine in BASE_ORDER.get(mode, BASE_ORDER["auto"])
+        return [engine for engine in order
                 if engine == "system" or now >= self._failed.get(engine, 0)]
 
     def _note_failure(self, engine, exc):
@@ -178,7 +251,7 @@ class Narrator(threading.Thread):
 
         async def save():
             talk = edge_tts.Communicate(clean_speech_text(text),
-                                        self.config.get("voice", "ru-RU-DmitryNeural"),
+                                        EDGE_VOICES[self._gender()],
                                         rate=str(self.config.get("voice_rate", "+0%")))
             await asyncio.wait_for(talk.save(self._path), 15)
 
@@ -189,6 +262,18 @@ class Narrator(threading.Thread):
         if os.path.getsize(self._path) < 1000:
             raise RuntimeError("сервис вернул пустой звук")
         self._play_mp3(self._path)
+
+    def _speak_polly(self, text):
+        for chunk in split_speech(clean_speech_text(text)):
+            url = POLLY_TTS.format(voice=POLLY_VOICES[self._gender()], text=quote(chunk))
+            request = Request(url, headers={"User-Agent": BROWSER_AGENT})
+            with urlopen(request, timeout=12) as response:
+                data = response.read()
+            if len(data) < 1000 or data[:1] not in (b"ID3", b"\xff"):
+                raise RuntimeError("сервис вернул не аудио")
+            with open(self._path, "wb") as file:
+                file.write(data)
+            self._play_mp3(self._path)
 
     def _speak_google(self, text):
         for chunk in split_speech(clean_speech_text(text)):
@@ -218,18 +303,19 @@ class Narrator(threading.Thread):
         """Пробует движок в отдельном потоке: done(успех, сообщение)."""
         def run():
             started = time.monotonic()
+            self._failed.pop(engine, None)
             try:
                 getattr(self, f"_speak_{engine}")("Проверка голоса. Джарвис на связи.")
-                self._failed.pop(engine, None)
-                done(True, f"«{engine}»: работает, {time.monotonic() - started:.1f} с")
+                done(True, f"«{engine}» работает, {time.monotonic() - started:.1f} с")
             except Exception as exc:
                 self._note_failure(engine, exc)
                 done(False, f"«{engine}»: ошибка — {exc}")  # текст ошибки виден в окне
         threading.Thread(target=run, daemon=True, name="voice-test").start()
 
     def describe(self):
-        names = {"edge": "нейроголос Edge", "google": "голос Google",
-                 "system": "системный голос Windows", "": "ещё не говорил"}
+        names = {"edge": "нейроголос Edge", "polly": "голос Polly",
+                 "google": "голос Google", "system": "системный голос Windows",
+                 "": "ещё не говорил"}
         return names.get(self.engine_used, self.engine_used)
 
 

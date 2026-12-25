@@ -42,7 +42,8 @@ HELP = """таймер на 5 минут
 курс доллара / курс евро
 что такое … / кто такой …
 сколько будет 25 умножить на 4
-напечатай … / скопируй, вставь, выдели всё
+печатай / печатай в блокноте / печатай в ворде (стоп — закончить)
+напиши … / напечатай … / скопируй, вставь, выдели всё
 закрой окно / сверни окно / новая вкладка / закрой вкладку
 следующий трек / предыдущий трек / пауза
 заряд батареи / состояние системы / свободное место
@@ -171,6 +172,60 @@ def press_combo(*keys):
         win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
 
 
+INPUT_KEYBOARD, KEYEVENTF_UNICODE, KEYEVENTF_KEYUP = 1, 0x0004, 0x0002
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = (("wVk", ctypes.c_ushort), ("wScan", ctypes.c_ushort),
+                ("dwFlags", ctypes.c_ulong), ("time", ctypes.c_ulong),
+                ("dwExtraInfo", ctypes.c_void_p))
+
+
+class _MOUSEINPUT(ctypes.Structure):  # нужна только для правильного размера объединения
+    _fields_ = (("dx", ctypes.c_long), ("dy", ctypes.c_long),
+                ("mouseData", ctypes.c_ulong), ("dwFlags", ctypes.c_ulong),
+                ("time", ctypes.c_ulong), ("dwExtraInfo", ctypes.c_void_p))
+
+
+class _INPUTUNION(ctypes.Union):
+    _fields_ = (("ki", _KEYBDINPUT), ("mi", _MOUSEINPUT))
+
+
+class _INPUT(ctypes.Structure):
+    _fields_ = (("type", ctypes.c_ulong), ("u", _INPUTUNION))
+
+
+def type_text(text):
+    """Печатает текст в активное окно: Word, Блокнот, браузер.
+
+    pyautogui не умеет кириллицу, поэтому отправляем Unicode-символы
+    через SendInput так же, как это делает экранная клавиатура.
+    """
+    events = []  # (виртуальная клавиша, скан-код, флаги)
+    for char in text:
+        if char == "\r":
+            continue
+        if char == "\n":
+            events += [(0x0D, 0, 0), (0x0D, 0, KEYEVENTF_KEYUP)]
+            continue
+        encoded = char.encode("utf-16-le")
+        for i in range(0, len(encoded), 2):  # символы вне BMP идут суррогатными парами
+            unit = int.from_bytes(encoded[i:i + 2], "little")
+            events += [(0, unit, KEYEVENTF_UNICODE),
+                       (0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)]
+    send = ctypes.windll.user32.SendInput
+    send.argtypes = (ctypes.c_uint, ctypes.POINTER(_INPUT), ctypes.c_int)
+    send.restype = ctypes.c_uint
+    for start in range(0, len(events), 80):  # порциями, чтобы окна не захлёбывались
+        part = events[start:start + 80]
+        array = (_INPUT * len(part))()
+        for index, (vk, scan, flags) in enumerate(part):
+            array[index].type = INPUT_KEYBOARD
+            array[index].u.ki = _KEYBDINPUT(vk, scan, flags, 0, None)
+        send(len(part), array, ctypes.sizeof(_INPUT))
+        time.sleep(0.01)
+
+
 class Skills:
     def __init__(self, executor):
         self.ex = executor
@@ -246,14 +301,8 @@ class Skills:
                 say("На какое время? Например: таймер на 5 минут.")
         elif cmd.startswith("напомни"):
             self.remind(cmd)
-        elif cmd.startswith("напечатай "):
-            win32clipboard.OpenClipboard()
-            try:
-                win32clipboard.EmptyClipboard()
-                win32clipboard.SetClipboardText(cmd[10:], win32con.CF_UNICODETEXT)
-            finally:
-                win32clipboard.CloseClipboard()
-            press_combo("ctrl", "v")
+        elif m := re.match(r"(?:напечатай|напиши) (.+)", cmd):
+            type_text(m.group(1)[:400])
         elif m := re.match(r"(?:сколько будет|посчитай|вычисли) (.+)", cmd):
             try:
                 say(f"Получается {round(calculate(m.group(1)), 4):g}.")

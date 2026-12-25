@@ -1,15 +1,22 @@
 # -*- coding: utf-8 -*-
 """
-Голосовой ассистент «Джарвис» 3.0 для Windows 10/11.
+Голосовой ассистент «Джарвис» 4.2 для Windows 10/11.
 
 Потоки:
     главный      — GUI (customtkinter) и проверка активного окна;
-    listener     — читает микрофон и режет речь на фразы (Vosk);
+    listener     — читает микрофон, режет речь на фразы, печатает под диктовку;
     recognizer   — уточняет фразу через Google (если есть связь);
-    executor     — разбирает и выполняет команды;
-    speaker      — озвучивает ответы (Windows SAPI).
+    executor     — диалог, разбор и выполнение команд;
+    speaker      — озвучивает ответы (Edge, Polly, Google или системный голос).
 Tkinter не потокобезопасен, поэтому фоновые потоки не трогают виджеты,
 а кладут сообщения в очередь ui_queue.
+
+Режимы общения:
+    ожидание — реагирует только на фразу, начинающуюся со слова «Джарвис»;
+    диалог   — открывается после обращения и держится dialog_timeout секунд,
+               уточнять имя не нужно; непонятная фраза без ИИ закрывает диалог;
+    диктовка — всё, что слышно, печатается в активное окно (Word, Блокнот),
+               пока не скажете «стоп».
 """
 
 import array
@@ -40,10 +47,8 @@ try:
     import psutil
     import pyaudio
     import pyautogui
-    import pythoncom
     import speech_recognition as sr
     import win32api
-    import win32com.client
     import win32con
     import win32event
     import win32gui
@@ -56,10 +61,11 @@ except ImportError as exc:
     ctypes.windll.user32.MessageBoxW(0, message, "Джарвис", 0x10)
     sys.exit(1)
 
-from agent import Brain, BrainError, Narrator, clean_speech_text, split_speech
 import settings_ui
+from agent import (Brain, BrainError, Narrator, clean_speech_text, list_sapi_voices,
+                   split_speech)
 from skills import (BASE_DIR, Skills, calculate, confirmed_action, press_combo,
-                    words_to_numbers)
+                    type_text, words_to_numbers)
 
 # Внутри .exe вшитые файлы (модель Vosk) распаковываются в sys._MEIPASS
 RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))
@@ -67,11 +73,16 @@ CONFIG_PATH = BASE_DIR / "config.json"
 
 DEFAULT_CONFIG = {
     "wake_words": ["джарвис", "жарвис", "джервис", "jarvis", "компьютер"],
-    # "google" — точнее, нужен интернет; "vosk" — только оффлайн
+    # "google" — уточняет фразу через Google; "vosk" — только оффлайн-модель
     "engine": "google",
     "vosk_model_path": "model",
     "microphone_name": "",        # пусто = микрофон Windows по умолчанию
     "voice_replies": True,
+    "voice_engine": "auto",       # auto / edge / polly / google / system
+    "voice_gender": "male",       # male / female
+    "sapi_voice": "",             # конкретный голос Windows или пусто = по полу
+    "voice_rate": "+0%",          # скорость речи
+    "dialog_timeout": 25,         # сколько секунд диалог ждёт продолжения
     # True  — окно видно ТОЛЬКО на рабочем столе и в Проводнике;
     # False — прячется лишь для браузеров, плееров, игр и полного экрана
     "strict_visibility": True,
@@ -79,16 +90,10 @@ DEFAULT_CONFIG = {
     "browser": "chrome",          # chrome / msedge / firefox
     "dota_path": "",              # пусто = запуск через Steam
     "city": "Москва",             # город для прогноза погоды
-    # Голос: auto — нейроголос Edge, а без интернета системный голос Windows
-    "voice_engine": "auto",       # auto / edge / system
-    "voice": "ru-RU-DmitryNeural",  # женский: ru-RU-SvetlanaNeural
-    "voice_rate": "+0%",
-    # ИИ для свободных вопросов. Ключ: openrouter.ai → Keys → Create key.
-    # Подходит и локальная модель: base_url http://localhost:11434/v1 (Ollama).
     "llm": {
         "base_url": "https://openrouter.ai/api/v1",
         "api_key": "",
-        "model": "",              # например meta-llama/llama-3.3-70b-instruct:free
+        "model": "",
         "temperature": 0.4,
     },
     "custom_apps": [
@@ -101,6 +106,17 @@ HIDE_TITLES = ("chrome", "firefox", "edge", "opera", "яндекс браузе�
 HIDE_PROCESSES = {"chrome.exe", "firefox.exe", "msedge.exe", "opera.exe",
                   "browser.exe", "brave.exe", "vlc.exe", "wmplayer.exe",
                   "microsoft.media.player.exe", "mpc-hc64.exe", "dota2.exe", "cs2.exe"}
+
+# Слова-команды для диктовки: «привет точка как дела» → «Привет. Как дела»
+PUNCT = {"точка": ".", "запятая": ",", "двоеточие": ":", "тире": "—", "абзац": "\n",
+         "вопросительный": "?", "восклицательный": "!", "скобка": "("}
+TWO_WORD_PUNCT = {"вопросительный знак": "?", "восклицательный знак": "!",
+                  "новая строка": "\n", "новый абзац": "\n", "открыть скобку": "(",
+                  "закрыть скобку": ")"}
+STOP_WORDS = {"стоп", "хватит", "закончить", "заверши", "завершить", "перестань",
+              "отмена", "отмени"}
+OFF_PHRASES = {"пока", "до свидания", "отбой", "закрой диалог", "заверши диалог",
+               "замолчи", "замолчи совсем"}
 
 log = logging.getLogger("jarvis")
 
@@ -166,6 +182,45 @@ def normalize(text):
     text = re.sub(r"(?<!\d)[.,:]|[.,:](?!\d)", " ", text)  # «18:30» и «2,5» остаются
     text = re.sub(r"(?<=[^\W\d])-|-(?=[^\W\d])", " ", text)
     return words_to_numbers(" ".join(text.split()))
+
+
+def _punct_tokens(words):
+    """Заменяет произнесённые знаки препинания на символы."""
+    tokens, index = [], 0
+    while index < len(words):
+        pair = " ".join(words[index:index + 2])
+        if words[index:index + 3] == ["с", "новой", "строки"]:
+            tokens.append("\n")
+            index += 3
+        elif pair in TWO_WORD_PUNCT:
+            tokens.append(TWO_WORD_PUNCT[pair])
+            index += 2
+        elif words[index] in PUNCT:
+            tokens.append(PUNCT[words[index]])
+            index += 1
+        else:
+            tokens.append(words[index])
+            index += 1
+    return tokens
+
+
+def _build_text(tokens):
+    """Собирает текст: знаки препинания приклеиваются к предыдущему слову."""
+    text = ""
+    for token in tokens:
+        if token == "\n":
+            text = text.rstrip() + "\n"
+        elif token in ".,;:!?)]":
+            text = text.rstrip() + token
+        elif token == "(":
+            text += (" " if text and not text.endswith(("\n", " ")) else "") + token
+        elif token == "—":
+            text = text.rstrip() + " — "
+        else:
+            if text and not text.endswith(("\n", " ")) and text.strip():
+                text += " "
+            text += token
+    return text
 
 
 def list_microphones():
@@ -252,10 +307,17 @@ SITES = {
 APPS = {
     r"калькулятор": ("калькулятор", "calc.exe"),
     r"блокнот": ("блокнот", "notepad.exe"),
+    r"ворд|microsoft word|word": ("Word", "winword.exe"),
+    r"эксель|excel": ("Excel", "excel.exe"),
+    r"powerpoint|повер поинт|презентаци": ("PowerPoint", "powerpnt.exe"),
     r"диспетчер задач": ("диспетчер задач", "taskmgr.exe"),
     r"параметры|настройки": ("параметры", "ms-settings:"),
     r"paint|паинт|пэйнт": ("Paint", "mspaint.exe"),
     r"проводник": ("проводник", "explorer.exe"),
+}
+
+PROTOCOLS = {
+    r"стим|steam": ("Steam", "steam://open/main"),
 }
 
 VERBS = r"(?:открой|открыть|запусти|запустить|включи|включить|покажи)"
@@ -274,17 +336,24 @@ class CommandExecutor(threading.Thread):
         self.config = config
         self.ui = ui_queue
         self.speaker = speaker
+        self.voice = None            # назначается из App после создания VoiceEngine
         self.queue = queue.Queue()
         self.wake_words = {normalize(w) for w in config["wake_words"]}
+        self.timeout = float(config.get("dialog_timeout", 25))
+        self.dialog_until = 0.0      # до какого времени работает режим диалога
         self.pending = None          # (действие, срок подтверждения)
-        self.awaiting_until = 0      # после одного «Джарвис» ждём команду
+        self.dictating = False
+        self._missed = False
         self.last_reply = ""
         self.skills = Skills(self)
         self.brain = Brain(self)
-        self._ai_depth = 0  # защита от рекурсии «ИИ → команда → ИИ»
+
+    # — Обратная связь с окном —
 
     def reply(self, text):
         self.last_reply = text
+        if self.voice is not None:  # чтобы не принять свой голос за команду
+            self.voice.last_spoken = text
         log.info("Ответ: %s", text)
         self.ui.put(("log", "Джарвис", text))
         self.speaker.say(text)
@@ -294,31 +363,9 @@ class CommandExecutor(threading.Thread):
         self.last_reply = text
         self.ui.put(("log", "Джарвис", text))
 
-    def ask_ai(self, text):
-        """Свободный вопрос к LLM; её команды выполняем в том же потоке."""
-        if not self.brain.enabled():
-            self.reply("Не понимаю эту команду. Для свободных вопросов впишите ключ ИИ "
-                       "в настройки, файл config точка json.")
-            return
-        self._ai_depth += 1
-        self.ui.put(("status", "Думаю…", "wait"))
-        try:
-            spoken, commands = self.brain.ask(text)
-        except BrainError as exc:
-            log.error("ИИ недоступен: %s", exc)
-            self.reply("Не смог связаться с ИИ. Проверьте интернет, ключ и модель.")
-            return
-        finally:
-            self._ai_depth -= 1
-            self.ui.put(("status", "Слушаю вас", "listen"))
-        if spoken:
-            self.reply(spoken)
-        for command in commands:
-            log.info("Команда от ИИ: %s", command)
-            self.execute(normalize(command))
+    # — Основной цикл —
 
     def run(self):
-        pythoncom.CoInitialize()
         while True:
             try:
                 self.skills.tick()
@@ -327,14 +374,24 @@ class CommandExecutor(threading.Thread):
             try:
                 source, text = self.queue.get(timeout=0.5)
             except queue.Empty:
-                if self.pending and time.monotonic() > self.pending[1]:
+                now = time.monotonic()
+                if self.pending and now > self.pending[1]:
                     self.cancel_pending("Время подтверждения истекло, отменяю.")
+                if (self.dialog_until and now > self.dialog_until
+                        and not self.dictating and not self.pending):
+                    self.end_dialog()
                 continue
             try:
                 self.handle(source, normalize(text))
             except Exception as exc:
                 log.exception("Ошибка команды %r", text)
                 self.reply(f"Не удалось выполнить команду: {exc}")
+
+    def end_dialog(self):
+        self.dialog_until = 0.0
+        self.ui.put(("status", "Жду «Джарвис»", "standby"))
+
+    # — Распознавание обращения —
 
     def is_wake_word(self, word):
         # нестрогое сравнение: распознавание часто искажает «Джарвис»
@@ -349,74 +406,101 @@ class CommandExecutor(threading.Thread):
             return True, " ".join(words[start + 1:])
         return False, text
 
+    # — Разбор фразы —
+
     def handle(self, source, text):
         if not text:
             return
+        if source == "system":  # VoiceEngine сообщил: диктовку остановили голосом
+            self.stop_dictation()
+            return
+
         woke, command = self.strip_wake_word(text)
+        now = time.monotonic()
+
+        if self.dictating:
+            return  # пока идёт диктовка, фразы печатает VoiceEngine
 
         if self.pending:
-            if command in self.YES and time.monotonic() <= self.pending[1]:
+            if command in self.YES and now <= self.pending[1]:
                 self.confirm_power()
                 return
             if command in self.NO:
                 self.cancel_pending("Отменено.")
                 return
 
-        # Ввод с клавиатуры не требует ключевого слова
-        if source == "voice" and not woke and time.monotonic() > self.awaiting_until:
-            self.ui.put(("heard", f"Услышал «{text}». Начните со слова «Джарвис»"))
+        if source == "voice":
+            # Вне диалога реагируем только на обращение по имени
+            if not woke and now > self.dialog_until:
+                log.info("Не ко мне, пропускаю: %s", text)
+                return
+            if woke and not command:
+                self.dialog_until = now + self.timeout
+                self.ui.put(("status", "Слушаю вас", "listen"))
+                self.reply("Слушаю.")
+                return
+            self.dialog_until = now + self.timeout
+            self.ui.put(("status", "Слушаю вас", "listen"))
+            self.ui.put(("log", "Вы", command or text))
+        else:  # текст из поля ввода обращения не требует
+            self.ui.put(("log", "Вы", text))
+            command = text
+
+        if not command:
             return
 
-        self.ui.put(("log", "Вы", text))
-        if woke and not command:
-            self.awaiting_until = time.monotonic() + 8
-            self.reply("Слушаю.")
+        if command in OFF_PHRASES:
+            if "замолчи" in command:
+                self.speaker.stop()
+            self.end_dialog()
+            self.reply("Хорошо.")
             return
-        self.awaiting_until = 0
 
-        if re.match(r"напомни|напечатай|запиши|заметка|добавь", command):
-            parts = [command]  # свободный текст не разбиваем на команды
+        self._missed = False
+        self.execute(command)
+        if not self._missed:
+            return
+        if source == "voice":
+            # Непонятная фраза без ИИ: молча возвращаемся в ожидание имени
+            log.info("Фраза не распознана как команда: %s", command)
+            self.end_dialog()
         else:
-            parts = re.split(rf"\s+(?:и затем|и потом|а потом|затем|потом|и)\s+(?={VERBS}\b)",
-                             command)
-        # Отдельно открывать браузер не нужно, если дальше открывается сайт
-        if any(re.search("|".join(SITES), p) or re.match(r"(найди|загугли|поищи)", p)
-               for p in parts):
-            parts = [p for p in parts if not re.fullmatch(rf"{VERBS} браузер", p)]
-        for part in parts:
-            self.execute(part)
+            self.reply("Не понимаю эту команду. Скажите «что ты умеешь».")
 
     def execute(self, cmd):
         def has(pattern):
             return re.search(pattern, cmd) is not None
 
-        if self.skills.handle(cmd):
+        # Диктовка проверяется первой: «включи диктовку» не должна открывать программы
+        if match := re.match(
+                r"^(?:включи |начни |запусти )?(?:режим )?(?:диктовк[ауи]|печатай|печатать|"
+                r"диктуй|начни печатать)(?: (?:в|текст в) ?(ворде|word|блокноте|notepad|блокнот))?$",
+                cmd):
+            self.start_dictation(match.group(1))
+        elif self.skills.handle(cmd):
             return
         # Память о пользователе, смена голоса и «замолчи» — до общего разбора
-        if match := re.match(r"^(?:запомни|запиши в память)\b[,:]?\s*(.+)", cmd):
+        elif match := re.match(r"^(?:запомни|запиши в память)\b[,:]?\s*(.+)", cmd):
             self.brain.remember(match.group(1))
             self.reply("Запомнил.")
-            return
-        if has(r"^(что ты помнишь|что ты обо мне знаешь|что в памяти)$"):
+        elif has(r"^(что ты помнишь|что ты обо мне знаешь|что в памяти)$"):
             self.reply("Я помню: " + "; ".join(self.brain.memory) if self.brain.memory
                        else "Пока ничего о вас не запомнил.")
-            return
-        if match := re.match(r"^(?:забудь|удали из памяти)\b[,:]?\s*(.+)", cmd):
+        elif match := re.match(r"^(?:забудь|удали из памяти)\b[,:]?\s*(.+)", cmd):
             self.reply("Убрал из памяти." if self.brain.forget(match.group(1))
                        else "Не нашёл такого в памяти.")
-            return
-        if match := re.search(r"голос (женский|мужской)", cmd):
-            self.config["voice"] = ("ru-RU-SvetlanaNeural"
-                                    if match.group(1) == "женский" else "ru-RU-DmitryNeural")
+        elif match := re.search(r"голос (женский|мужской)", cmd):
+            self.config["voice_gender"] = "female" if match.group(1) == "женский" else "male"
             save_config(self.config)
-            self.reply("Хорошо, теперь я говорю этим голосом.")
-            return
-        if has(r"^(замолчи|стоп говори|хватит говорить)$"):
+            self.speaker.reset_failures()
+            self.reply("Хорошо, теперь я говорю " + ("женским голосом."
+                                                    if match.group(1) == "женский"
+                                                    else "мужским голосом."))
+        elif has(r"^стоп говори$"):
             self.speaker.stop()
             self.note("Молчу.")
-            return
-        # Поиск проверяется первым: в запросе могут быть слова других команд
-        if search := re.match(
+        # Поиск проверяется раньше открытия программ: в запросе встречаются любые слова
+        elif search := re.match(
                 r"(?:найди|поищи|загугли)(?: (?:в|на) (ютубе|ютуб|youtube|интернете|гугле))? (.+)",
                 cmd):
             where, query_text = search.groups()
@@ -425,6 +509,12 @@ class CommandExecutor(threading.Thread):
                     else "https://www.google.com/search?q=")
             self.open_url(base + quote_plus(query_text))
             self.reply(f"Ищу: {query_text}.")
+        elif match := re.match(r"(?:зайди|перейди) на (.+)|открой сайт (.+)", cmd):
+            site = (match.group(1) or match.group(2)).replace(" ", "")
+            if "." not in site:
+                site += ".ru"
+            self.open_url("https://" + site)
+            self.reply(f"Открываю {site}.")
         elif has(r"отмени\w* (выключение|перезагрузку)"):
             result = subprocess.run(["shutdown", "/a"], capture_output=True,
                                     stdin=subprocess.DEVNULL,
@@ -461,7 +551,69 @@ class CommandExecutor(threading.Thread):
         elif self._ai_depth:
             self.reply("С этой командой не справился.")
         else:
-            self.ask_ai(cmd)  # свободный вопрос или просьба к ИИ
+            self._missed = not self.ask_ai(cmd)  # свободный вопрос или просьба к ИИ
+
+    # — Диктовка в активное окно —
+
+    def start_dictation(self, target=None):
+        if self.dictating:
+            self.reply("Уже печатаю.")
+            return
+        if self.voice is None or not self.voice.model_available():
+            self.reply("Для диктовки нужна речевая модель. Проверьте папку model.")
+            return
+        if target:
+            app = "winword.exe" if target in ("ворде", "word") else "notepad.exe"
+            try:
+                os.startfile(app)
+            except OSError as exc:
+                log.error("Запуск %s: %s", app, exc)
+                self.reply("Не удалось открыть программу для диктовки.")
+                return
+        time.sleep(1.2)  # даём программе открыться
+        self.dictating = True
+        self.voice.begin_dictation()
+        self.dialog_until = time.monotonic() + self.timeout
+        self.ui.put(("status", "Печатаю под диктовку", "dictation"))
+        self.reply("Печатаю. Скажите «стоп», чтобы закончить.")
+
+    def stop_dictation(self):
+        if not self.dictating:
+            return
+        self.dictating = False
+        if self.voice is not None:
+            self.voice.end_dictation()
+        self.dialog_until = time.monotonic() + self.timeout
+        self.ui.put(("status", "Слушаю вас", "listen"))
+        self.reply("Готово.")
+
+    # — Свободный вопрос к ИИ —
+
+    def ask_ai(self, text):
+        """True — ИИ ответил или попытался; False — ИИ не настроен."""
+        if not self.brain.enabled():
+            return False
+        self._ai_depth += 1
+        self.ui.put(("status", "Думаю…", "wait"))
+        try:
+            spoken, commands = self.brain.ask(text)
+        except BrainError as exc:
+            log.error("ИИ недоступен: %s", exc)
+            self.reply("Не смог связаться с ИИ. Проверьте интернет, ключ и модель.")
+            return True
+        finally:
+            self._ai_depth -= 1
+            self.ui.put(("status", "Слушаю вас", "listen"))
+        if spoken:
+            self.reply(spoken)
+        for command in commands:
+            log.info("Команда от ИИ: %s", command)
+            self.execute(normalize(command))
+        return True
+
+    _ai_depth = 0  # защита от рекурсии «ИИ → команда → ИИ»
+
+    # — Открытие программ и папок —
 
     def open_target(self, target):
         if not target:
@@ -491,6 +643,11 @@ class CommandExecutor(threading.Thread):
             if re.search(pattern, target):
                 # API учитывает перенос папок, например в OneDrive
                 self.launch(shell.SHGetFolderPath(0, csidl, None, 0), f"папку {name}")
+                return
+
+        for pattern, (name, url) in PROTOCOLS.items():
+            if re.search(pattern, target):
+                self.launch(url, name)
                 return
 
         for pattern, (name, url) in SITES.items():
@@ -615,7 +772,7 @@ class CommandExecutor(threading.Thread):
         self.reply(message)
 
 
-# ───────────────────────── Распознавание ─────────────────────────
+# ───────────────────────── Распознавание и диктовка ─────────────────────────
 
 class VoiceEngine:
     """Фразы выделяет сам Vosk, поэтому порог громкости не нужен
@@ -636,6 +793,11 @@ class VoiceEngine:
         self.recognizer.operation_timeout = 5
         self.google_retry_at = 0
         self.vosk_model = None
+        self.wake_words = set()
+        self.last_spoken = ""          # эхо: не принимаем свой голос за команду
+        self.dictation_mode = False
+        self.rec_reset = False
+        self.partial_words, self.typed_count, self.last_char = [], 0, ""
 
     def start(self):
         threading.Thread(target=self.listen_loop, daemon=True, name="listener").start()
@@ -644,14 +806,23 @@ class VoiceEngine:
     def status(self, text, state="listen"):
         self.ui.put(("status", text, state))
 
-    def load_vosk(self):
-        if self.vosk_model:
-            return True
+    # — Модель оффлайн-распознавания —
+
+    def model_path(self):
         path = Path(self.config["vosk_model_path"])
         if not path.is_absolute():
             path = BASE_DIR / path
             if not path.is_dir():
                 path = RESOURCE_DIR / self.config["vosk_model_path"]
+        return path
+
+    def model_available(self):
+        return self.vosk_model is not None or self.model_path().is_dir()
+
+    def load_vosk(self):
+        if self.vosk_model:
+            return True
+        path = self.model_path()
         if not path.is_dir():
             return False
         previous = os.getcwd()
@@ -674,6 +845,78 @@ class VoiceEngine:
         from vosk import KaldiRecognizer
         return KaldiRecognizer(self.vosk_model, self.RATE)
 
+    # — Диктовка: печать в активное окно —
+
+    def begin_dictation(self):
+        self.dictation_mode = True
+        self.rec_reset = True
+        self.partial_words, self.typed_count = [], 0
+
+    def end_dictation(self):
+        self.dictation_mode = False
+        self.rec_reset = True
+        self.partial_words, self.typed_count = [], 0
+
+    def request_stop(self):
+        self.end_dictation()
+        self.commands.put(("system", "dictation_stop"))
+
+    def _strip_wake(self, words):
+        if words and difflib.get_close_matches(words[0], self.wake_words, 1, 0.75):
+            return words[1:]
+        return words
+
+    @staticmethod
+    def _is_stop(words):
+        return bool(words) and words[0] in STOP_WORDS and len(words) <= 3
+
+    def _type_words(self, words):
+        text = _build_text(_punct_tokens(words))
+        if not text:
+            return
+        if self.last_char not in ("", "\n") and text[0] not in ".,;:!?)]":
+            text = " " + text
+        if self.last_char in ("", "\n", ".", "!", "?"):  # новое предложение — с заглавной
+            index = next((i for i, char in enumerate(text) if char.isalpha()), None)
+            if index is not None:
+                text = text[:index] + text[index].upper() + text[index + 1:]
+        type_text(text)
+        self.last_char = text[-1]
+
+    def dictation_partial(self, partial):
+        """Печатаем только устойчивые слова: частичный результат Vosk может
+        ещё поменяться, поэтому последнее слово придерживаем до финала."""
+        words = self._strip_wake(partial.split())
+        if not words:
+            return
+        if self._is_stop(words):
+            self.request_stop()
+            return
+        common = 0
+        for left, right in zip(self.partial_words, words):
+            if left != right:
+                break
+            common += 1
+        stable = min(common, len(words) - 1)
+        if stable > self.typed_count:
+            self._type_words(words[self.typed_count:stable])
+            self.typed_count = stable
+        self.partial_words = words
+
+    def dictation_final(self, text):
+        words = self._strip_wake(text.split())
+        self.partial_words = []
+        if not words:
+            return
+        if self._is_stop(words):
+            self.request_stop()
+            return
+        if len(words) > self.typed_count:
+            self._type_words(words[self.typed_count:])
+        self.typed_count = 0
+
+    # — Микрофон —
+
     def listen_loop(self):
         self.status("Загружаю распознавание…", "wait")
         self.load_vosk()
@@ -688,7 +931,7 @@ class VoiceEngine:
                                     input=True, input_device_index=index,
                                     frames_per_buffer=self.CHUNK)
                 log.info("Микрофон открыт: %s", name or "по умолчанию")
-                self.status("Слушаю вас")
+                self.status("Жду «Джарвис»", "standby")
                 self.capture(stream)
                 stream.close()
             except Exception as exc:
@@ -707,6 +950,10 @@ class VoiceEngine:
         dead_since, dead = time.monotonic(), False
 
         while not (self.stop.is_set() or self.restart.is_set()):
+            if self.rec_reset:  # вход или выход из диктовки: начинаем фразу заново
+                self.rec_reset = False
+                rec, buffer, speaking = self.new_recognizer(), [], False
+                history.clear()
             data = stream.read(self.CHUNK, exception_on_overflow=False)
             peak = max(map(abs, array.array("h", data)), default=0)
             self.ui.put(("level", peak))
@@ -716,13 +963,16 @@ class VoiceEngine:
                 dead_since = time.monotonic()
                 if dead:
                     dead = False
-                    self.status("Слушаю вас")
+                    if not self.dictation_mode:
+                        self.status("Жду «Джарвис»", "standby")
             elif not dead and time.monotonic() - dead_since > 4:
                 dead = True
-                self.status("Микрофон молчит: выберите другой ниже", "error")
+                self.status("Микрофон молчит: выберите другой", "error")
 
-            if self.paused.is_set() or self.speaker.busy.is_set():
-                if buffer or history:  # не распознаём собственный голос
+            # Не слушаем себя: пока говорим и 0,25 с после окончания фразы
+            if (self.paused.is_set() or self.speaker.busy.is_set()
+                    or time.monotonic() - self.speaker.finished_at < 0.25):
+                if buffer or history:
                     buffer, speaking = [], False
                     history.clear()
                     rec = self.new_recognizer()
@@ -739,11 +989,16 @@ class VoiceEngine:
                     else:
                         buffer.append(data)
                     self.ui.put(("heard", partial + "…"))
+                    if self.dictation_mode:
+                        self.dictation_partial(partial)
                 elif buffer:
                     buffer.append(data)
                 if done or len(buffer) > 100:  # не длиннее 10 секунд
                     text = json.loads(rec.Result() if done else rec.FinalResult())["text"]
-                    if text:
+                    if self.dictation_mode:
+                        if text:
+                            self.dictation_final(text)
+                    elif text:
                         self.push(b"".join(buffer or history), text)
                     buffer = []
                     history.clear()
@@ -791,9 +1046,15 @@ class VoiceEngine:
                 continue
             try:
                 text = self.recognize(raw, offline_text)
-                if text:
-                    log.info("Услышано: %s", text)
-                    self.commands.put(("voice", text))
+                if not text:
+                    continue
+                # Эхо собственного голоса: похоже на последнюю реплику ассистента
+                if self.last_spoken and difflib.SequenceMatcher(
+                        None, normalize(text), normalize(self.last_spoken)).ratio() > 0.7:
+                    log.info("Похоже на эхо, пропускаю: %s", text)
+                    continue
+                log.info("Услышано: %s", text)
+                self.commands.put(("voice", text))
             except Exception:
                 log.exception("Ошибка распознавания")
 
@@ -808,6 +1069,8 @@ STATES = {  # состояние → два цвета сферы
     "wait": ((251, 191, 36), (249, 115, 22)),
     "error": ((248, 113, 113), (190, 24, 93)),
     "pause": ((100, 116, 139), (51, 65, 85)),
+    "standby": ((71, 85, 105), (30, 41, 59)),
+    "dictation": ((52, 211, 153), (5, 150, 105)),
 }
 
 
@@ -860,6 +1123,8 @@ class App(ctk.CTk):
         self.speaker = Narrator(config, config["voice_replies"])
         self.executor = CommandExecutor(config, self.ui_queue, self.speaker)
         self.voice = VoiceEngine(config, self.ui_queue, self.executor.queue, self.speaker)
+        self.executor.voice = self.voice
+        self.voice.wake_words = set(self.executor.wake_words)
         self.detector = VisibilityDetector(config["strict_visibility"])
         self.visible = True
         self.last_decision = None
@@ -872,7 +1137,8 @@ class App(ctk.CTk):
 
         self.build_ui()
         # Панель настроек создаётся последней и перекрывает окно через place()
-        settings_ui.build_settings_panel(self, save_config, BASE_DIR / "assistant.log")
+        settings_ui.build_settings_panel(self, save_config, BASE_DIR / "assistant.log",
+                                         list_sapi_voices())
         self.place_window()
         self.append_log("Джарвис", "Привет! Скажите «Джарвис, что ты умеешь».")
 
@@ -1008,7 +1274,7 @@ class App(ctk.CTk):
         if self.voice.paused.is_set():
             self.voice.paused.clear()
             self.pause_button.configure(text="❚❚")
-            self.set_status("Слушаю вас", "listen")
+            self.set_status("Жду «Джарвис»", "standby")
         else:
             self.voice.paused.set()
             self.pause_button.configure(text="▶")
@@ -1093,19 +1359,18 @@ class App(ctk.CTk):
         self.settings_overlay.place(relx=0, rely=0, relwidth=1, relheight=1)
         self.settings_overlay.lift()
 
-    def close_settings(self):
-        self.settings_overlay.place_forget()
-
     def apply_settings(self):
         """Применяет config.json без перезапуска программы."""
         self.attributes("-alpha", float(self.config_data["opacity"]))
         self.executor.wake_words = {normalize(w) for w in self.config_data["wake_words"]}
+        self.voice.wake_words = set(self.executor.wake_words)
+        self.executor.timeout = float(self.config_data["dialog_timeout"])
         self.detector.strict = bool(self.config_data["strict_visibility"])
-        self.executor.brain = Brain(self.executor)  # новый ключ и модель — новый мозг
+        self.executor.brain = Brain(self.executor)
         self.speaker.enabled = bool(self.config_data["voice_replies"])
-        # говорящий браузер сразу сообщит, какой голос выбран
-        self.after(200, lambda: self.note(f"Голос: {self.config_data['voice']}, "
-                                          f"движок: {self.config_data['voice_engine']}"))
+        self.speaker.reset_failures()  # новый выбор голоса пробуем сразу
+        gender = "женский" if str(self.config_data.get("voice_gender")) == "female" else "мужской"
+        self.executor.note(f"Настройки сохранены. Выбран {gender} голос.")
 
     def quit_app(self):
         self.voice.stop.set()
@@ -1119,12 +1384,18 @@ def selftest():
         engine = VoiceEngine(dict(DEFAULT_CONFIG), queue.Queue(), queue.Queue(), None)
         assert engine.load_vosk(), "модель Vosk не загрузилась"
         assert engine.new_recognizer() is not None
+        assert engine.model_available()
         assert normalize("Таймер на двадцать пять минут!") == "таймер на 25 минут"
         assert normalize("в восемнадцать тридцать") == "в 18 30"
         assert calculate("25 умножить на 4") == 100
-        assert render_orb("listen", 0.5).size == (150, 150)
+        assert render_orb("dictation", 0.5).size == (150, 150)
         assert split_speech("слово " * 100) and len(split_speech("а" * 400)[0]) <= 170
+        text = _build_text(_punct_tokens("привет точка как дела вопросительный знак".split()))
+        assert text == "привет. как дела?", text
+        assert clean_speech_text("**Привет** 😀 https://ya.ru") == "Привет ссылка"
         assert Narrator(dict(DEFAULT_CONFIG), True).describe() == "ещё не говорил"
+        assert _build_text(_punct_tokens("новая строка привет".split())) == "\nпривет"
+        assert callable(type_text)  # печать кириллицы в активное окно доступна
         import settings_ui  # noqa: F401  панель настроек должна собираться в .exe
 
         class Stub:  # заготовка исполнителя для проверки мозга
@@ -1133,17 +1404,11 @@ def selftest():
         stub = Stub()
         stub.config = dict(DEFAULT_CONFIG)
         stub.ui = queue.Queue()
-        brain = Brain(stub)
-        assert not brain.enabled(), "ИИ без ключа не должен включаться"
-        brain.remember("тест")
-        assert brain.forget("тест") == 1
-        spoken, commands = " ", []
-        content = 'Сейчас включу.\nCMD: включи калькулятор\nCMD: который час'
-        for line in content.splitlines():
-            if line.startswith("CMD: "):
-                commands.append(line[5:])
-        assert commands == ["включи калькулятор", "который час"]
-        assert clean_speech_text("**Привет** 😀 https://ya.ru") == "Привет ссылка"
+        stub.skills = Skills(stub)
+        stub.brain = Brain(stub)
+        assert not stub.brain.enabled(), "ИИ без ключа не должен включаться"
+        stub.brain.remember("тест")
+        assert stub.brain.forget("тест") == 1
         log.info("Самопроверка пройдена")
         return 0
     except Exception:

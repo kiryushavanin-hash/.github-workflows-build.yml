@@ -1,26 +1,29 @@
 # -*- coding: utf-8 -*-
 """Окно настроек Джарвиса поверх основного окна.
 
-Содержит голос, окно, ИИ, город, слова обращения, проверку голоса
-и журнал с кнопкой копирования — чтобы ошибки было видно и можно было прислать.
+Голос и пол, скорость речи, таймаут диалога, окно, ИИ, город, слова обращения,
+проверка каждого голосового движка и журнал с кнопкой копирования.
 """
 
 import os
 import customtkinter as ctk
 
-BG, CARD, BORDER, TEXT, MUTED, ACCENT = "#0a0e1a", "#131a2c", "#232d47", "#eef2ff", "#7c89a8", "#4f8cff"
+BG, CARD, BORDER = "#0a0e1a", "#131a2c", "#232d47"
+TEXT, MUTED, ACCENT = "#eef2ff", "#7c89a8", "#4f8cff"
 DANGER, OK = "#f87171", "#4ade80"
 
-ENGINES = {"Авто: нейроголос, потом запасные": "auto",
-           "Только нейроголос Edge": "edge", "Голос Google": "google",
-           "Системный голос Windows": "system"}
-VOICES = {"Дмитрий (мужской)": "ru-RU-DmitryNeural",
-          "Светлана (женский)": "ru-RU-SvetlanaNeural"}
+ENGINES = {"Авто: нейроголос, затем запасные": "auto",
+           "Нейроголос Edge": "edge", "Голос Polly": "polly",
+           "Голос Google": "google", "Системный голос Windows": "system"}
+GENDERS = {"Мужской": "male", "Женский": "female"}
+TESTS = (("Нейроголос", "edge"), ("Polly", "polly"),
+         ("Google", "google"), ("Системный", "system"))
 
 
-def build_settings_panel(app, save_config, log_path):
+def build_settings_panel(app, save_config, log_path, sapi_voices):
     """Создаёт панель настроек и вешает на app: settings_overlay, refresh_settings."""
     frame = ctk.CTkFrame(app, fg_color=BG, corner_radius=0)
+    sapi_values = ["Авто по полу"] + list(sapi_voices)
 
     top = ctk.CTkFrame(frame, fg_color="transparent")
     top.pack(fill="x", padx=18, pady=(14, 4))
@@ -36,8 +39,7 @@ def build_settings_panel(app, save_config, log_path):
     body.pack(fill="both", expand=True, padx=10, pady=(0, 8))
 
     def menu_style():
-        # у CTkOptionMenu нет border_color, у CTkEntry — параметров списка,
-        # поэтому наборы аргументов разные
+        # у CTkOptionMenu нет border_color, у CTkEntry — параметров списка
         return {"fg_color": CARD, "button_color": CARD, "button_hover_color": BORDER,
                 "dropdown_fg_color": CARD, "text_color": TEXT, "font": ("Segoe UI", 12)}
 
@@ -52,25 +54,33 @@ def build_settings_panel(app, save_config, log_path):
         ctk.CTkLabel(parent, text=text, text_color=MUTED, justify="left", wraplength=320,
                      font=("Segoe UI", 11)).pack(fill="x", padx=14, pady=(0, 8))
 
-    def entry(parent, value, placeholder=""):
+    def entry(parent, placeholder=""):
         widget = ctk.CTkEntry(parent, height=34, corner_radius=10, fg_color=CARD,
                               border_color=BORDER, text_color=TEXT, font=("Segoe UI", 12),
                               placeholder_text=placeholder)
-        widget.insert(0, value)
         widget.pack(fill="x", padx=14, pady=(0, 8))
         return widget
+
+    def small_button(parent, title, command, width=86):
+        return ctk.CTkButton(parent, text=title, height=30, corner_radius=10, width=width,
+                             fg_color=BORDER, hover_color="#2f3b5c", text_color=TEXT,
+                             font=("Segoe UI", 11), command=command)
 
     # — Голос —
     block = card("Голос")
     engine_menu = ctk.CTkOptionMenu(block, values=list(ENGINES), **menu_style())
     engine_menu.pack(fill="x", padx=14, pady=(0, 8))
-    voice_menu = ctk.CTkOptionMenu(block, values=list(VOICES), **menu_style())
-    voice_menu.pack(fill="x", padx=14, pady=(0, 8))
+    gender_menu = ctk.CTkOptionMenu(block, values=list(GENDERS), **menu_style())
+    gender_menu.pack(fill="x", padx=14, pady=(0, 8))
+    sapi_menu = ctk.CTkOptionMenu(block, values=sapi_values, **menu_style())
+    sapi_menu.pack(fill="x", padx=14, pady=(0, 6))
+    hint(block, "Голос Windows пригодится, если интернета нет. Мужской голос Windows "
+                "есть не во всех версиях: при необходимости добавьте русский язык "
+                "в параметрах Windows.")
     rate_row = ctk.CTkFrame(block, fg_color="transparent")
     rate_row.pack(fill="x", padx=14, pady=(0, 6))
-    rate_label = ctk.CTkLabel(rate_row, text="Скорость речи", text_color=MUTED,
-                              font=("Segoe UI", 11))
-    rate_label.pack(side="left")
+    ctk.CTkLabel(rate_row, text="Скорость речи", text_color=MUTED,
+                 font=("Segoe UI", 11)).pack(side="left")
     rate_value = ctk.CTkLabel(rate_row, text="+0%", text_color=TEXT,
                               font=("Segoe UI Semibold", 11))
     rate_value.pack(side="right")
@@ -88,6 +98,10 @@ def build_settings_panel(app, save_config, log_path):
 
     test_row = ctk.CTkFrame(block, fg_color="transparent")
     test_row.pack(fill="x", padx=10, pady=(0, 4))
+    result = ctk.CTkLabel(block, text="Проверка покажет, какой голос звучит и почему "
+                                      "не работают остальные.", text_color=MUTED,
+                          justify="left", wraplength=320, font=("Segoe UI", 11))
+    result.pack(fill="x", padx=14, pady=(2, 10))
 
     def show_result(ok, text):
         # ответ приходит из потока проверки, поэтому идём через очередь окна
@@ -98,19 +112,28 @@ def build_settings_panel(app, save_config, log_path):
         result.configure(text=f"Проверяю «{engine}»…", text_color=MUTED)
         app.speaker.test(engine, show_result)
 
-    for title, engine in (("Нейроголос", "edge"), ("Google", "google"),
-                          ("Системный", "system")):
-        ctk.CTkButton(test_row, text=title, height=30, corner_radius=10, width=86,
-                      fg_color=BORDER, hover_color="#2f3b5c", text_color=TEXT,
-                      font=("Segoe UI", 11),
-                      command=lambda e=engine: run_test(e)).pack(side="left", padx=3)
-    result = ctk.CTkLabel(block, text="Проверка покажет, какой голос работает и почему "
-                                      "падают остальные.", text_color=MUTED,
-                          justify="left", wraplength=320, font=("Segoe UI", 11))
-    result.pack(fill="x", padx=14, pady=(2, 10))
+    for title, engine in TESTS:
+        small_button(test_row, title, lambda e=engine: run_test(e)).pack(side="left", padx=3)
 
-    # — Окно —
-    block = card("Окно")
+    # — Диалог и окно —
+    block = card("Диалог и окно")
+    dialog_row = ctk.CTkFrame(block, fg_color="transparent")
+    dialog_row.pack(fill="x", padx=14, pady=(0, 6))
+    ctk.CTkLabel(dialog_row, text="Ждать продолжение диалога", text_color=MUTED,
+                 font=("Segoe UI", 11)).pack(side="left")
+    dialog_value = ctk.CTkLabel(dialog_row, text="25 с", text_color=TEXT,
+                                font=("Segoe UI Semibold", 11))
+    dialog_value.pack(side="right")
+
+    def on_dialog(value):
+        dialog_value.configure(text=f"{int(value)} с")
+
+    dialog_slider = ctk.CTkSlider(block, from_=10, to=60, number_of_steps=10,
+                                  button_color=ACCENT, progress_color=ACCENT, fg_color=BORDER,
+                                  command=on_dialog)
+    dialog_slider.pack(fill="x", padx=14, pady=(0, 6))
+    hint(block, "После слова «Джарвис» команды можно говорить без имени. Если ассистент "
+                "не понял фразу и ИИ не подключён, он сам возвращается в ожидание.")
     strict_switch = ctk.CTkSwitch(block, text="Только на рабочем столе и в Проводнике",
                                   progress_color=ACCENT, text_color=TEXT,
                                   font=("Segoe UI", 12))
@@ -133,12 +156,19 @@ def build_settings_panel(app, save_config, log_path):
                                  fg_color=BORDER, command=on_alpha)
     alpha_slider.pack(fill="x", padx=14, pady=(0, 10))
 
+    # — Печать под диктовку —
+    block = card("Печать под диктовку")
+    hint(block, "Скажите «Джарвис, печатай в блокноте» или «печатай в ворде» — текст "
+                "будет печататься в открытое окно. Знаки: «точка», «запятая», "
+                "«вопросительный знак», «с новой строки». Закончить: «стоп».")
+    hint(block, "Нужна оффлайн-модель распознавания: папка model рядом с программой.")
+
     # — ИИ —
     block = card("ИИ для свободных вопросов")
-    key_entry = entry(block, "", "Ключ API: sk-or-v1-…")
+    key_entry = entry(block, "Ключ API: sk-or-v1-…")
     key_entry.configure(show="•")
-    model_entry = entry(block, "", "Модель: meta-llama/llama-3.3-70b-instruct:free")
-    base_entry = entry(block, "", "Адрес API: https://openrouter.ai/api/v1")
+    model_entry = entry(block, "Модель: meta-llama/llama-3.3-70b-instruct:free")
+    base_entry = entry(block, "Адрес API: https://openrouter.ai/api/v1")
     hint(block, "Бесплатный ключ: openrouter.ai → Keys → Create key. "
                 "Свой ИИ без интернета: Ollama, адрес http://localhost:11434/v1.")
 
@@ -146,10 +176,10 @@ def build_settings_panel(app, save_config, log_path):
     block = card("Прочее")
     ctk.CTkLabel(block, text="Город для погоды", text_color=MUTED, anchor="w",
                  font=("Segoe UI", 11)).pack(fill="x", padx=14)
-    city_entry = entry(block, "", "Москва")
+    city_entry = entry(block, "Москва")
     ctk.CTkLabel(block, text="Слова обращения через запятую", text_color=MUTED, anchor="w",
                  font=("Segoe UI", 11)).pack(fill="x", padx=14)
-    wake_entry = entry(block, "", "джарвис, компьютер")
+    wake_entry = entry(block, "джарвис, компьютер")
 
     # — Журнал и кнопки —
     block = card("Журнал и папка программы")
@@ -177,9 +207,7 @@ def build_settings_panel(app, save_config, log_path):
     for title, command in (("Обновить журнал", refresh_log),
                            ("Скопировать журнал", copy_log),
                            ("Открыть папку", lambda: os.startfile(str(log_path.parent)))):
-        ctk.CTkButton(tools, text=title, height=30, corner_radius=10, width=100,
-                      fg_color=BORDER, hover_color="#2f3b5c", text_color=TEXT,
-                      font=("Segoe UI", 11), command=command).pack(side="left", padx=3)
+        small_button(tools, title, command, width=100).pack(side="left", padx=3)
 
     save_row = ctk.CTkFrame(body, fg_color="transparent")
     save_row.pack(fill="x", padx=4, pady=(4, 14))
@@ -195,12 +223,17 @@ def build_settings_panel(app, save_config, log_path):
         config = app.config_data
         engine_menu.set(next((k for k, v in ENGINES.items()
                               if v == config.get("voice_engine", "auto")), list(ENGINES)[0]))
-        voice_menu.set(next((k for k, v in VOICES.items()
-                              if v == config.get("voice", VOICES["Дмитрий (мужской)"])),
-                             list(VOICES)[0]))
+        gender_menu.set(next((k for k, v in GENDERS.items()
+                              if v == config.get("voice_gender", "male")), list(GENDERS)[0]))
+        current = config.get("sapi_voice", "")
+        label = next((v for v in sapi_values if v == current or v.startswith(current + " — ")),
+                     sapi_values[0]) if current else sapi_values[0]
+        sapi_menu.set(label)
         rate_slider.set(int(str(config.get("voice_rate", "+0%")).rstrip("%") or 0))
         rate_value.configure(text=str(config.get("voice_rate", "+0%")))
         replies_switch.select() if config.get("voice_replies", True) else replies_switch.deselect()
+        dialog_slider.set(int(float(config.get("dialog_timeout", 25))))
+        dialog_value.configure(text=f"{int(float(config.get('dialog_timeout', 25)))} с")
         strict_switch.select() if config.get("strict_visibility", True) else strict_switch.deselect()
         alpha_slider.set(float(config.get("opacity", 0.96)))
         alpha_value.configure(text=f"{int(float(config.get('opacity', 0.96)) * 100)}%")
@@ -221,9 +254,12 @@ def build_settings_panel(app, save_config, log_path):
     def save():
         config = app.config_data
         config["voice_engine"] = ENGINES.get(engine_menu.get(), "auto")
-        config["voice"] = VOICES.get(voice_menu.get(), "ru-RU-DmitryNeural")
+        config["voice_gender"] = GENDERS.get(gender_menu.get(), "male")
+        label = sapi_menu.get()
+        config["sapi_voice"] = "" if label == sapi_values[0] else label.split(" — ")[0]
         config["voice_rate"] = f"{int(rate_slider.get()):+d}%"
         config["voice_replies"] = bool(replies_switch.get())
+        config["dialog_timeout"] = int(dialog_slider.get())
         config["opacity"] = round(float(alpha_slider.get()), 2)
         config["strict_visibility"] = bool(strict_switch.get())
         words = [w.strip().lower() for w in wake_entry.get().split(",") if w.strip()]
